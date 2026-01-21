@@ -71,6 +71,22 @@ def generate_config(model_name, context_len, attn_type):
     nprobe = max(int(n_clusters*0.018), 1)
 
     if attn_type == 'RetroInfer':
+        # Use n_centroids from config if explicitly set, otherwise compute dynamically
+        if 'n_centroids' in original_config[attn_type] and original_config[attn_type]['n_centroids'] != 8192:
+            # Use the value from config (user-specified)
+            n_clusters = original_config[attn_type]['n_centroids']
+            # Ensure n_clusters is a multiple of n_segments
+            n_clusters = ((n_clusters // n_segments) * n_segments) if n_clusters % n_segments != 0 else n_clusters
+            # Ensure num_centroids_per_segment is a multiple of 32 (for kmeans block_K requirement)
+            # num_centroids_per_segment = n_clusters // n_segments must be multiple of 32
+            num_centroids_per_segment = n_clusters // n_segments
+            if num_centroids_per_segment % 32 != 0:
+                # Round up to nearest multiple of 32
+                num_centroids_per_segment = ((num_centroids_per_segment // 32) + 1) * 32
+                n_clusters = num_centroids_per_segment * n_segments
+            # Also ensure n_clusters itself is a multiple of 32 (for safety)
+            n_clusters = ((n_clusters // 32) * 32) if n_clusters % 32 != 0 else n_clusters
+            nprobe = max(int(n_clusters*0.018), 1)
         original_config[attn_type]['n_centroids'] = n_clusters
         original_config[attn_type]['n_segment'] = n_segments
         original_config[attn_type]['nprobe'] = nprobe
@@ -98,7 +114,9 @@ if __name__ == "__main__":
     if data_path == "":
         TEST_FILE = os.path.join(PROJECT_ROOT, "simple_test_data.json")
     else:
-        TEST_FILE = os.path.join(PROJECT_ROOT, f"{data_path}")
+        # allow absolute paths, ~, and relative paths (relative to current working dir)
+        data_path = os.path.expanduser(data_path)
+        TEST_FILE = data_path if os.path.isabs(data_path) else os.path.abspath(data_path)
     print(colored(f"Loading test data from {TEST_FILE}", 'yellow'))
     data = json.load(open(TEST_FILE))   # [{"input": str, "outputs": str}, ...]
     prompt = []

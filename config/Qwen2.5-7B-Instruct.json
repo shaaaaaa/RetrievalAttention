@@ -8,6 +8,7 @@
         "nprobe": 150,
         "max_compute_cluster_num": 2048,
         "cache_unit_size": 8,
-        "cache_cluster_num": 450
+        "cache_cluster_num": 450,
+        "prefill_topk_query_window": 8
     }
 }

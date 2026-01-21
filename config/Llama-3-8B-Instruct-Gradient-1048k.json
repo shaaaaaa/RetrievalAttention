@@ -3,11 +3,12 @@
         "static_pattern_start": 4,
         "static_pattern_end": 64,
         "core": 22,
-        "n_centroids": 8192,
+        "n_centroids": 1024,
         "n_segment": 16,
         "nprobe": 150,
         "max_compute_cluster_num": 2048,
         "cache_unit_size": 8,
-        "cache_cluster_num": 450
+        "cache_cluster_num": 450,
+        "prefill_topk_query_window": 256
     }
 }

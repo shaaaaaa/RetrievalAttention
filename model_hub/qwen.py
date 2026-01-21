@@ -236,7 +236,8 @@ class QwenModel(LLM):
                 cache_unit_size = retroinfer_config["cache_unit_size"],
                 cache_cluster_num = retroinfer_config["cache_cluster_num"],
                 num_gpus = self.num_gpus,
-                model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
+                model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1)),
+                prefill_topk_query_window = retroinfer_config.get("prefill_topk_query_window", 8)
             )
         else:
             raise ValueError(f"Unsupported attention type: {self.attention_type}")

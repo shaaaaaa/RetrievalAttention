@@ -39,7 +39,8 @@ class retroinfer_cache(KV_Cache):
         cache_unit_size: int,
         cache_cluster_num: int,
         num_gpus: int,
-        model_size: int
+        model_size: int,
+        prefill_topk_query_window: int = 8
     ) -> None:
         super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, num_gpus, model_size)
         self.valid_start = valid_start
@@ -94,6 +95,30 @@ class retroinfer_cache(KV_Cache):
         self.nprobe = nprobe    # retrieve zone size
         self.max_compute_cluster_num = max_compute_cluster_num
         self.es_cluster_num = max_compute_cluster_num - nprobe  # estimation zone size
+
+        # pre-select clusters once after prefill using the last x query tokens (per layer),
+        # and reuse the selection during decode (avoid per-token topk search).
+        self.prefill_topk_query_window = max(int(prefill_topk_query_window), 0)
+        self.use_prefill_topk = self.prefill_topk_query_window > 0
+        self._prefill_topk_ready = [False for _ in range(self.layer_num)]
+        # cache last-x query vectors (CPU pinned) for each layer, filled during prefill
+        if self.use_prefill_topk:
+            self.prefill_query_cache = [
+                torch.zeros(
+                    (self.batch_size, self.prefill_topk_query_window, self.num_heads, self.head_dim),
+                    dtype=self.dtype, pin_memory=True
+                ).contiguous()
+                for _ in range(self.layer_num)
+            ]
+            # per batch, how many tokens are actually valid in the cached window (<= x)
+            self.prefill_query_lens = torch.zeros((self.batch_size,), dtype=torch.int32, pin_memory=True).contiguous()
+            # cached topk cluster ids for wave buffer (CPU pinned), per layer
+            self.prefill_cluster_ids = [
+                torch.empty((self.batch_size * self.kv_head, self.nprobe), dtype=torch.int64, pin_memory=True).contiguous()
+                for _ in range(self.layer_num)
+            ]
+            # cached topk (max_compute_cluster_num) ids for estimation zone (GPU), per layer
+            self.prefill_cI = [None for _ in range(self.layer_num)]
 
         # initialize thread pool
         self.thread_pool = ThreadPool(core)
@@ -344,6 +369,82 @@ class retroinfer_cache(KV_Cache):
                 self.cluster_size[ldx] = self.cluster_size[ldx].to(self.layer_mapping[str(ldx)]).contiguous()
             self.cache_stride = self.cache_size
             self.allocate_computation_buffer()
+        
+        # Prepare prefill topk selection if enabled
+        if self.use_prefill_topk:
+            self._prepare_prefill_topk()
+        
+        # Statistics: count actual number of non-empty clusters
+        if hasattr(self, 'cluster_size') and len(self.cluster_size) > 0:
+            for ldx in range(self.layer_num):
+                # cluster_size shape: [batch_size*kv_head, n_centroids]
+                cluster_size_layer = self.cluster_size[ldx]  # on GPU or CPU
+                if cluster_size_layer.device.type == 'cuda':
+                    cluster_size_layer = cluster_size_layer.cpu()
+                # Count non-empty clusters (size > 0) per batch*kv_head, then average
+                non_empty = (cluster_size_layer > 0).sum(dim=1).float().mean().item()  # average across batch*kv_head
+                if ldx == 0:  # print once for first layer as representative
+                    print(f"[Cluster Statistics] Layer {ldx}: Total allocated clusters (n_centroids) = {self.n_centroids}, "
+                          f"Average non-empty clusters = {non_empty:.1f}, "
+                          f"Cache cluster num (max limit) = {self.cache_size // math.ceil((self.input_length - self.static_pattern_total) // self.n_centroids / self.page_size) if self.n_centroids > 0 else 0}")
+        
+        # Statistics for topk retrieval: count vectors in selected clusters
+        if self.use_prefill_topk and hasattr(self, 'prefill_cI') and len(self.prefill_cI) > 0:
+            for ldx in range(self.layer_num):
+                if self._prefill_topk_ready[ldx] and self.prefill_cI[ldx] is not None:
+                    # prefill_cI shape: [batch_size*kv_head, max_compute_cluster_num]
+                    selected_cluster_ids = self.prefill_cI[ldx]  # GPU tensor
+                    cluster_size_layer = self.cluster_size[ldx]  # GPU or CPU
+                    
+                    # Move to CPU for statistics
+                    if selected_cluster_ids.device.type == 'cuda':
+                        selected_cluster_ids = selected_cluster_ids.cpu()
+                    if cluster_size_layer.device.type == 'cuda':
+                        cluster_size_layer = cluster_size_layer.cpu()
+                    
+                    # For first batch*kv_head group (representative)
+                    # selected_cluster_ids[0] shape: [max_compute_cluster_num]
+                    # cluster_size_layer[0] shape: [n_centroids]
+                    selected_ids = selected_cluster_ids[0].numpy()  # [max_compute_cluster_num]
+                    cluster_sizes = cluster_size_layer[0].numpy()  # [n_centroids]
+                    
+                    # Count unique selected clusters and their vector counts
+                    unique_selected = set(selected_ids.tolist())
+                    num_selected_clusters = len(unique_selected)
+                    
+                    # Sum vectors in selected clusters
+                    total_vectors = 0
+                    cluster_vector_counts = {}
+                    for cluster_id in unique_selected:
+                        if 0 <= cluster_id < len(cluster_sizes):
+                            vec_count = int(cluster_sizes[cluster_id])
+                            cluster_vector_counts[int(cluster_id)] = vec_count
+                            total_vectors += vec_count
+                    
+                    print(f"[TopK Retrieval Statistics] Layer {ldx}: Selected {num_selected_clusters} clusters (max_compute_cluster_num={self.max_compute_cluster_num}), "
+                          f"Total vectors in selected clusters = {total_vectors}")
+                    
+                    # Calculate statistics
+                    if cluster_vector_counts:
+                        vec_counts = list(cluster_vector_counts.values())
+                        avg_vectors = sum(vec_counts) / len(vec_counts)
+                        min_vectors = min(vec_counts)
+                        max_vectors = max(vec_counts)
+                        print(f"  Average vectors per cluster: {avg_vectors:.1f}, Min: {min_vectors}, Max: {max_vectors}")
+                    
+                    # Print all cluster vector counts
+                    sorted_counts = sorted(cluster_vector_counts.items())
+                    print(f"  All {num_selected_clusters} clusters vector counts (cluster_id: vector_count):")
+                    # Print in a more compact format: 10 clusters per line
+                    for i in range(0, len(sorted_counts), 10):
+                        batch = sorted_counts[i:i+10]
+                        batch_str = ", ".join([f"{cid}:{cnt}" for cid, cnt in batch])
+                        print(f"    {batch_str}")
+                    break  # Only print for first layer
+
+        # after meta index is ready on GPU, pre-select topk clusters once using cached prefill queries
+        if self.use_prefill_topk:
+            self._prepare_prefill_topk()
     
 
     def prefill_update_kv_cache(self, query_states, key_states, value_states, layer_idx, batch_idx): 
@@ -410,6 +511,29 @@ class retroinfer_cache(KV_Cache):
         self.value_sum[layer_idx][batch_idx*self.kv_head:(batch_idx+1)*self.kv_head, :, :].copy_(_value_sum)                    # (group_num, n_centroids, dim)
         self.centroids_mask[layer_idx][batch_idx*self.kv_head:(batch_idx+1)*self.kv_head, :].copy_(_cluster_size == 0)          # (group_num, n_centroids)
         self.cluster_size[layer_idx][batch_idx*self.kv_head:(batch_idx+1)*self.kv_head, :].copy_(_cluster_size.to(self.dtype))  # (group_num, n_centroids)
+
+        # cache last-x query vectors (per layer) for later one-time topk selection
+        if self.use_prefill_topk:
+            # only use valid (non-padding) tokens: [valid_start, seq_len)
+            # take the last x tokens from valid range
+            valid_end = seq_len
+            start_pos = max(int(valid_start), int(valid_end) - self.prefill_topk_query_window)
+            window_len = max(int(valid_end) - int(start_pos), 0)
+            window_len = min(window_len, self.prefill_topk_query_window)
+            # right-align into fixed-size window buffer
+            if window_len > 0:
+                # query_states: [1, seq_len, num_heads, head_dim] on GPU
+                # use start_pos to ensure we only cache valid tokens
+                q_win = query_states[0, start_pos:start_pos+window_len, :, :].detach()
+                # clear then fill (keep deterministic, avoid stale tokens for short prompts)
+                self.prefill_query_cache[layer_idx][batch_idx].zero_()
+                self.prefill_query_cache[layer_idx][batch_idx, self.prefill_topk_query_window-window_len:self.prefill_topk_query_window, :, :].copy_(
+                    q_win, non_blocking=True
+                )
+                self.prefill_query_lens[batch_idx] = window_len
+            else:
+                self.prefill_query_cache[layer_idx][batch_idx].zero_()
+                self.prefill_query_lens[batch_idx] = 0
 
         # these data will be used to organize the cpu kv
         self.cluster_size_cpu = _cluster_size.cpu().contiguous()    # (group_num, n_centroids)
@@ -537,14 +661,19 @@ class retroinfer_cache(KV_Cache):
 
         static_len = self.static_pattern_total if layer_idx == self.layer_num - 1 else self.static_pattern_total + 1
 
-        # search for TopK centroids
-        batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
-                           self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
-                           self.RSQRT_DIM, 0)       # [batch_size*group_num, group_size, n_centroids]
-        dist = torch.sum(self.softmax_o, dim=1)     # [batch_size*group_num, n_centroids]
-        dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)
-        cI = torch.topk(dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True)[1] # [batch_size*group_num, max_consider_cluster]
-        self.cluster_ids.copy_(cI[..., :self.nprobe])
+        # search for TopK centroids (either reuse prefill selection, or fallback to per-token search)
+        if self.use_prefill_topk and self._prefill_topk_ready[layer_idx]:
+            # CPU pinned -> CPU pinned copy for wave_buffer consumption
+            self.cluster_ids.copy_(self.prefill_cluster_ids[layer_idx])
+            cI = self.prefill_cI[layer_idx]
+        else:
+            batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
+                               self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
+                               self.RSQRT_DIM, 0)       # [batch_size*group_num, group_size, n_centroids]
+            dist = torch.sum(self.softmax_o, dim=1)     # [batch_size*group_num, n_centroids]
+            dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)
+            cI = torch.topk(dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True)[1] # [batch_size*group_num, max_consider_cluster]
+            self.cluster_ids.copy_(cI[..., :self.nprobe])
 
         # estimation zone computation
         if self.es_cluster_num > 0:
@@ -595,3 +724,70 @@ class retroinfer_cache(KV_Cache):
                                 self.buffer_size, static_len)
 
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
+
+    def _prepare_prefill_topk(self):
+        """
+        Compute topk cluster ids once after prefill, using cached last-x query vectors and per-layer centroids.
+        Stores:
+          - self.prefill_cluster_ids[layer_idx] (CPU pinned): [batch_groups, nprobe]
+          - self.prefill_cI[layer_idx] (GPU): [batch_groups, max_compute_cluster_num]
+        """
+        # Note: This runs before decoding starts. It's OK to temporarily move the shared gemm/softmax buffers
+        # across devices; decoding will move them as needed.
+        for ldx in range(self.layer_num):
+            device = self.layer_mapping[str(ldx)]
+            torch.cuda.set_device(device)
+
+            # move shared buffers to this layer's device if needed
+            if self.gemm_o.device != torch.device(device):
+                self.gemm_o = self.gemm_o.to(device)
+                self.softmax_o = self.softmax_o.to(device)
+                self.norm = self.norm.to(device)
+                self.sum = self.sum.to(device)
+                self.es_centroids = self.es_centroids.to(device)
+                self.es_value_sum = self.es_value_sum.to(device)
+                self.es_cluster_size = self.es_cluster_size.to(device)
+
+            # move cached query window to GPU
+            q_cache_cpu = self.prefill_query_cache[ldx]  # [batch, x, heads, dim] on CPU pinned
+            q_cache = q_cache_cpu.to(device, non_blocking=True).contiguous()
+
+            # build token-active mask per batch (right-aligned)
+            # shape: [batch, x] bool
+            x = self.prefill_topk_query_window
+            lens = self.prefill_query_lens.to(device, non_blocking=True)  # [batch]
+            pos = torch.arange(x, device=device, dtype=torch.int32).view(1, x)  # [1, x]
+            active_bt = pos >= (x - lens.view(self.batch_size, 1))  # right-aligned valid tokens
+            # expand to batch_groups (batch_size * kv_head)
+            active_bg = active_bt.repeat_interleave(self.kv_head, dim=0)  # [batch_groups, x]
+
+            # accumulate dist over tokens (float32 for stability)
+            dist_acc = torch.zeros((self.batch_groups, self.n_centroids), device=device, dtype=torch.float32)
+            cnt = torch.zeros((self.batch_groups, 1), device=device, dtype=torch.float32)
+
+            for t in range(x):
+                if not torch.any(active_bg[:, t]):
+                    continue
+                # q_cache: [batch, x, num_heads, dim]
+                # Use the same format as original code: (batch_size, 1, head_num, dim)
+                q_t = q_cache[:, t:t+1, :, :].contiguous()  # [batch, 1, num_heads, dim]
+                batch_gemm_softmax(
+                    q_t, self.centroids[ldx], self.gemm_o, self.norm, self.sum, self.softmax_o,
+                    self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
+                    self.RSQRT_DIM, 0
+                )
+                dist_t = torch.sum(self.softmax_o, dim=1).to(torch.float32)  # [batch_groups, n_centroids]
+                mask_t = active_bg[:, t].to(torch.float32).view(self.batch_groups, 1)
+                dist_acc += dist_t * mask_t
+                cnt += mask_t
+
+            # avoid div-by-zero (shouldn't happen for normal prompts, but keep safe)
+            cnt = torch.clamp(cnt, min=1.0)
+            dist_acc = dist_acc / cnt
+            dist_acc.masked_fill_(self.centroids_mask[ldx], float(self.DTYPE_MIN))
+
+            cI = torch.topk(dist_acc, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True)[1].contiguous()
+            self.prefill_cI[ldx] = cI
+            # GPU -> CPU pinned copy for wave buffer
+            self.prefill_cluster_ids[ldx].copy_(cI[..., :self.nprobe], non_blocking=True)
+            self._prefill_topk_ready[ldx] = True
