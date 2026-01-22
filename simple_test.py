@@ -28,7 +28,7 @@ def parse_args():
     parser.add_argument("--device", type=str, default="cuda:0", help="Device")
     parser.add_argument("--dtype", type=str, default="fp16", choices=["fp16", "bf16"], help="Dtype")
     parser.add_argument("--attn_type", type=str, default="RetroInfer",                                                      \
-                        choices=["Full_Flash_Attn", "RetroInfer"], help="Attention method")
+                        choices=["Full_Flash_Attn", "RetroInfer", "RetroInferPrefillTopk"], help="Attention method")
     parser.add_argument("--model_name", type=str, default="gradientai/Llama-3-8B-Instruct-Gradient-1048k",                  \
                         choices=["gradientai/Llama-3-8B-Instruct-Gradient-1048k", "Qwen/Qwen2.5-7B-Instruct",               \
                         "Qwen/Qwen2.5-72B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"], help="huggingface model name")
@@ -70,11 +70,16 @@ def generate_config(model_name, context_len, attn_type):
     n_clusters = lower if abs(n_clusters - lower) <= abs(n_clusters - upper) else upper
     nprobe = max(int(n_clusters*0.018), 1)
 
-    if attn_type == 'RetroInfer':
+    if attn_type == 'RetroInfer' or attn_type == 'RetroInferPrefillTopk':
+        # Use RetroInfer config for both types
+        config_key = 'RetroInfer'
+        if config_key not in original_config:
+            raise ValueError(f"Config key 'RetroInfer' not found in config file")
+        
         # Use n_centroids from config if explicitly set, otherwise compute dynamically
-        if 'n_centroids' in original_config[attn_type] and original_config[attn_type]['n_centroids'] != 8192:
+        if 'n_centroids' in original_config[config_key] and original_config[config_key]['n_centroids'] != 8192:
             # Use the value from config (user-specified)
-            n_clusters = original_config[attn_type]['n_centroids']
+            n_clusters = original_config[config_key]['n_centroids']
             # Ensure n_clusters is a multiple of n_segments
             n_clusters = ((n_clusters // n_segments) * n_segments) if n_clusters % n_segments != 0 else n_clusters
             # Ensure num_centroids_per_segment is a multiple of 32 (for kmeans block_K requirement)
@@ -87,14 +92,16 @@ def generate_config(model_name, context_len, attn_type):
             # Also ensure n_clusters itself is a multiple of 32 (for safety)
             n_clusters = ((n_clusters // 32) * 32) if n_clusters % 32 != 0 else n_clusters
             nprobe = max(int(n_clusters*0.018), 1)
-        original_config[attn_type]['n_centroids'] = n_clusters
-        original_config[attn_type]['n_segment'] = n_segments
-        original_config[attn_type]['nprobe'] = nprobe
-        original_config[attn_type]['cache_cluster_num'] = nprobe*3
-        original_config[attn_type]['max_compute_cluster_num'] = max(int(n_clusters/4), nprobe)
+        original_config[config_key]['n_centroids'] = n_clusters
+        original_config[config_key]['n_segment'] = n_segments
+        original_config[config_key]['nprobe'] = nprobe
+        original_config[config_key]['cache_cluster_num'] = nprobe*3
+        # Test with 4 clusters
+        original_config[config_key]['nprobe'] = 4
+        original_config[config_key]['max_compute_cluster_num'] = 4
     
     if attn_type != "Full_Flash_Attn":
-        print(original_config[attn_type])
+        print(original_config.get('RetroInfer', {}))
     
     return original_config
 

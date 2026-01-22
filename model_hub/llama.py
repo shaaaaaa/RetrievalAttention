@@ -7,7 +7,7 @@ import torch.nn.functional as F
 import flashinfer
 from transformers import AutoTokenizer, LlamaForCausalLM, LlamaConfig
 from .LLM import LLM
-from cache_hub import flash_attn_cache, retroinfer_cache
+from cache_hub import flash_attn_cache, retroinfer_cache, retroinfer_prefill_topk_cache
 from attn_hub import prefill_full_flash_attn, decode_full_flash_attn, retroinfer_prefill_attn, retroinfer_decode_attn
 
 
@@ -191,6 +191,32 @@ class LlamaModel(LLM):
                 cache_unit_size = retroinfer_config["cache_unit_size"],
                 cache_cluster_num = retroinfer_config["cache_cluster_num"],
                 num_gpus = self.num_gpus,
+                model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1))
+            )
+        elif self.attention_type == 'RetroInferPrefillTopk':
+            retroinfer_config = llama_config.get('RetroInfer')  # Use same config as RetroInfer
+
+            self.kv_cache = retroinfer_prefill_topk_cache(
+                valid_start = valid_start,
+                layer_num = self.num_layers,
+                batch_size = self.batch_size,
+                max_length = self.max_new_length + real_input_length,
+                num_key_value_heads = self.num_key_value_heads,
+                num_heads = self.num_heads,
+                head_dim = self.head_dim,
+                dtype = self.dtype,
+                layer_mapping = self.layer_mapping,
+                max_new_length = self.max_new_length,
+                static_pattern_start = retroinfer_config["static_pattern_start"],
+                static_pattern_end = retroinfer_config["static_pattern_end"],
+                core = retroinfer_config["core"],
+                n_centroids = retroinfer_config["n_centroids"],
+                n_segment = retroinfer_config["n_segment"],
+                nprobe = retroinfer_config["nprobe"],
+                max_compute_cluster_num = retroinfer_config["max_compute_cluster_num"],
+                cache_unit_size = retroinfer_config["cache_unit_size"],
+                cache_cluster_num = retroinfer_config["cache_cluster_num"],
+                num_gpus = self.num_gpus,
                 model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1)),
                 prefill_topk_query_window = retroinfer_config.get("prefill_topk_query_window", 8)
             )
@@ -232,7 +258,7 @@ class LlamaModel(LLM):
     def prefill_attention(self, query_states, key_states, value_states):
         if self.attention_type == 'Full_Flash_Attn':
             attn_out = prefill_full_flash_attn(query_states, key_states, value_states, causal=True)
-        elif self.attention_type == 'RetroInfer':
+        elif self.attention_type == 'RetroInfer' or self.attention_type == 'RetroInferPrefillTopk':
             attn_out = retroinfer_prefill_attn(query_states, key_states, value_states, causal=True)
         else:
             raise ValueError(f"Unsupported attention type: {self.attention_type}")
@@ -242,7 +268,7 @@ class LlamaModel(LLM):
     def decode_attention(self, query_states, key_states, value_states, layer_idx):
         if self.attention_type == 'Full_Flash_Attn':
             attn_out = decode_full_flash_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
-        elif self.attention_type == 'RetroInfer':
+        elif self.attention_type == 'RetroInfer' or self.attention_type == 'RetroInferPrefillTopk':
             attn_out = retroinfer_decode_attn(query_states, key_states, value_states, layer_idx, self.kv_cache)
         else:
             raise ValueError(f"Unsupported attention type: {self.attention_type}")
@@ -269,7 +295,7 @@ class LlamaModel(LLM):
             if hidden_states.shape[1] == 1:
                 self.kv_cache.batch_indices = self.kv_cache.batch_indices.to(next_device)
                 self.kv_cache.valid_length = self.kv_cache.valid_length.to(next_device)
-        elif self.attention_type == 'RetroInfer':
+        elif self.attention_type == 'RetroInfer' or self.attention_type == 'RetroInferPrefillTopk':
             if hidden_states.shape[1] == 1:
                 self.kv_cache.gemm_o = self.kv_cache.gemm_o.to(next_device)
                 self.kv_cache.softmax_o = self.kv_cache.softmax_o.to(next_device)
