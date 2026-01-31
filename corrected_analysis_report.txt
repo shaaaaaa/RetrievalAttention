@@ -1,0 +1,7 @@
+修正后的重要Token命中率分析报告
+(只统计: 开头17个token + 结尾27个token + 答案前7个token)
+
+全局Recall: 0.9575 (11521/12032)
+开头Token Recall: 0.9226 (4015/4352)
+结尾Token Recall: 0.9925 (6860/6912)
+答案Token Recall: 0.8411 (646/768)

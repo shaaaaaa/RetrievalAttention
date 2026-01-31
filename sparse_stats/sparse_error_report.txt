@@ -1,0 +1,18 @@
+Sparse Error Report
+Layers: 32, Heads: 32
+Top-k ratio: 0.05
+Mean: 0.027857, Std: 0.084909
+
+Most sparse layers (lowest error), top 5:
+  Layer 2: 0.002033
+  Layer 25: 0.002751
+  Layer 27: 0.005401
+  Layer 29: 0.005586
+  Layer 3: 0.005782
+
+Most dense layers (highest error), top 5:
+  Layer 0: 0.498590
+  Layer 13: 0.036714
+  Layer 11: 0.030795
+  Layer 14: 0.027338
+  Layer 7: 0.021473

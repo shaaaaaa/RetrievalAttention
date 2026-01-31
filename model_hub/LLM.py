@@ -1,4 +1,8 @@
 import time
+import os
+import math
+import numpy as np
+import matplotlib.pyplot as plt
 import torch
 from termcolor import colored
 
@@ -27,6 +31,12 @@ class LLM:
         self.max_length = max_length
         self.dtype = dtype
         self.device_map = device_map
+        self.attn_vis_enable = False
+        self.attn_vis_done = False
+        self.attn_vis_layer = 0
+        self.attn_vis_head = 0
+        self.attn_vis_max_tokens = 256
+        self.attn_vis_output_dir = None
 
 
     def layer_prefill(self, layer_idx, start_bdx, hidden_states):
@@ -53,6 +63,8 @@ class LLM:
         query_states = query_states.view(bsz, seq_len, self.num_heads, self.head_dim)       # reshape [bs, seq_len, dim] => [bs, seq_len, head, head_dim]
         key_states = key_states.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
         value_states = value_states.view(bsz, seq_len, self.num_key_value_heads, self.head_dim)
+
+        self._maybe_save_attention_matrix(query_states, key_states, layer_idx, start_bdx)
 
         key_states, value_states = self.kv_cache.prefill_update_kv_cache(query_states, key_states, value_states, layer_idx, start_bdx)
         torch.cuda.empty_cache()
@@ -197,6 +209,123 @@ class LLM:
         
         return outputs_ids
 
+    def _find_subsequence_positions(self, seq, pattern):
+        if not pattern or len(pattern) > len(seq):
+            return None
+        pat_len = len(pattern)
+        for i in range(0, len(seq) - pat_len + 1):
+            if seq[i:i + pat_len] == pattern:
+                return list(range(i, i + pat_len))
+        return None
+
+    def _find_best_alignment_positions(self, seq, pattern, max_window=None):
+        if not pattern:
+            return [], 0, None
+        window_end = len(seq)
+        if max_window is not None:
+            window_end = min(window_end, int(max_window))
+        pat_len = len(pattern)
+        if window_end < pat_len:
+            return [-1] * pat_len, 0, None
+        best_offset = None
+        best_match = -1
+        for offset in range(0, window_end - pat_len + 1):
+            match = 0
+            for i in range(pat_len):
+                if seq[offset + i] == pattern[i]:
+                    match += 1
+            if match > best_match:
+                best_match = match
+                best_offset = offset
+                if best_match == pat_len:
+                    break
+        if best_offset is None:
+            return [-1] * pat_len, 0, None
+        positions = [
+            (best_offset + i) if seq[best_offset + i] == pattern[i] else -1
+            for i in range(pat_len)
+        ]
+        return positions, best_match, best_offset
+
+    def _compute_important_positions(self, inputs_ids):
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is None:
+            return None
+
+        important_specs = [
+            (
+                "prefix",
+                "Some special magic numbers are hidden within the following text. "
+                "Make sure to memorize it. I will quiz you about the numbers afterwards."
+            ),
+            (
+                "suffix",
+                "What are all the special magic numbers for apple mentioned in the provided text? "
+                "The special magic numbers for apple mentioned in the provided text are"
+            ),
+            ("number", "1234567")
+        ]
+        labels = [name for name, _ in important_specs]
+
+        inputs_cpu = inputs_ids.detach().cpu().tolist()
+        positions_by_batch = []
+
+        for bdx, seq in enumerate(inputs_cpu):
+            batch_positions = []
+            for name, text in important_specs:
+                if name == "prefix":
+                    variants = [text]
+                else:
+                    variants = [text]
+                    if not text.startswith(" "):
+                        variants.append(" " + text)
+                    if not text.startswith("\n"):
+                        variants.append("\n" + text)
+                    if not text.startswith("\n\n"):
+                        variants.append("\n\n" + text)
+
+                found_positions = None
+                matched_count = 0
+                used_fuzzy = False
+                best_offset = None
+                for variant in variants:
+                    pattern_ids = tokenizer.encode(variant, add_special_tokens=False)
+                    if not pattern_ids:
+                        continue
+                    found_positions = self._find_subsequence_positions(seq, pattern_ids)
+                    if found_positions:
+                        matched_count = len(found_positions)
+                        break
+
+                if not found_positions and name == "prefix":
+                    pattern_ids = tokenizer.encode(text, add_special_tokens=False)
+                    if pattern_ids:
+                        max_window = min(len(seq), max(len(pattern_ids) * 2, len(pattern_ids) + 128))
+                        found_positions, matched_count, best_offset = self._find_best_alignment_positions(
+                            seq, pattern_ids, max_window=max_window
+                        )
+                        used_fuzzy = True
+
+                if not found_positions:
+                    found_positions = []
+                    print(f"[Important Tokens] Batch {bdx}: label '{name}' not found in input_ids.")
+                else:
+                    total_tokens = len(found_positions)
+                    if used_fuzzy:
+                        print(
+                            f"[Important Tokens] Batch {bdx}: label '{name}' partial matched "
+                            f"{matched_count}/{total_tokens} tokens (best_offset={best_offset})."
+                        )
+                    else:
+                        print(
+                            f"[Important Tokens] Batch {bdx}: label '{name}' matched "
+                            f"{len(found_positions)} tokens."
+                        )
+                batch_positions.append(found_positions)
+            positions_by_batch.append(batch_positions)
+
+        return labels, positions_by_batch
+
 
     def generate(self, attention_type, inputs_ids, attention_masks, max_new_length, attn_config=None):
         """ LLM Inference.
@@ -215,14 +344,75 @@ class LLM:
         self.input_length = input_length
         self.max_new_length = max_new_length
         self.attention_type = attention_type
+        if attention_type == "RetroInfer" and attn_config is not None:
+            retroinfer_config = attn_config.get(attention_type, {})
+            self.attn_vis_enable = bool(retroinfer_config.get("attention_matrix_enable", False))
+            self.attn_vis_layer = int(retroinfer_config.get("attention_matrix_layer", 0))
+            self.attn_vis_head = int(retroinfer_config.get("attention_matrix_head", 0))
+            self.attn_vis_max_tokens = int(retroinfer_config.get("attention_matrix_max_tokens", 256))
+            self.attn_vis_output_dir = retroinfer_config.get("attention_matrix_output_dir", None)
+            self.attn_vis_done = False
 
         valid_start = attention_masks.shape[1] - torch.sum(attention_masks, dim=-1).detach().cpu().numpy()
         del attention_masks
         torch.cuda.empty_cache()
 
+        important_info = None
+        if attention_type == "RetroInfer":
+            important_info = self._compute_important_positions(inputs_ids)
+
         print("Allocate GPU buffers and CPU pin memory ...\n")
         self.init_kv_cache(input_length, valid_start, attn_config)
+        if attention_type == "RetroInfer" and important_info and hasattr(self.kv_cache, "set_debug_important"):
+            labels, positions_by_batch = important_info
+            self.kv_cache.set_debug_important(positions_by_batch, labels)
 
         outputs = self.inference(inputs_ids)
+        if attention_type == "RetroInfer" and hasattr(self.kv_cache, "save_sparse_stats"):
+            self.kv_cache.save_sparse_stats()
 
         return outputs
+
+    def _maybe_save_attention_matrix(self, query_states, key_states, layer_idx, batch_idx):
+        if not self.attn_vis_enable or self.attn_vis_done:
+            return
+        if batch_idx != 0:
+            return
+        if layer_idx != int(self.attn_vis_layer):
+            return
+
+        head = int(self.attn_vis_head)
+        if head < 0 or head >= self.num_heads:
+            return
+
+        group_size = self.num_heads // self.num_key_value_heads
+        kv_head = head // group_size
+        seq_len = query_states.shape[1]
+        max_tokens = min(int(self.attn_vis_max_tokens), int(seq_len))
+        if max_tokens <= 0:
+            return
+
+        with torch.no_grad():
+            q = query_states[0, :max_tokens, head, :]
+            k = key_states[0, :max_tokens, kv_head, :]
+            scores = torch.matmul(q, k.transpose(0, 1)) * (1.0 / math.sqrt(self.head_dim))
+            mask = torch.triu(torch.ones((max_tokens, max_tokens), device=scores.device, dtype=torch.bool), diagonal=1)
+            scores = scores.masked_fill(mask, torch.finfo(scores.dtype).min)
+            attn = torch.softmax(scores, dim=-1).float().cpu().numpy()
+
+        output_dir = self.attn_vis_output_dir or os.getcwd()
+        os.makedirs(output_dir, exist_ok=True)
+        base = f"attention_matrix_layer{layer_idx}_head{head}_n{max_tokens}"
+        np.savetxt(os.path.join(output_dir, f"{base}.csv"), attn, delimiter=",")
+
+        plt.figure(figsize=(6, 5))
+        plt.imshow(attn, aspect="auto", cmap="viridis")
+        plt.colorbar(label="Attention Weight")
+        plt.xlabel("Key Token Index")
+        plt.ylabel("Query Token Index")
+        plt.title(f"Attention Matrix (Layer {layer_idx}, Head {head})")
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, f"{base}.png"), dpi=200)
+        plt.close()
+
+        self.attn_vis_done = True

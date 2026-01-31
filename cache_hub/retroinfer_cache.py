@@ -1,5 +1,8 @@
 import math
+import os
 import torch
+import numpy as np
+import matplotlib.pyplot as plt
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
 
@@ -40,10 +43,37 @@ class retroinfer_cache(KV_Cache):
         cache_cluster_num: int,
         num_gpus: int,
         model_size: int,
-        prefill_topk_query_window: int = 8
+        prefill_topk_query_window: int = 8,
+        debug_important_enable: bool = False,
+        debug_important_pos = None,
+        debug_important_labels = None,
+        debug_important_layer: int = 0,
+        debug_important_group: int = 0,
+        sparse_stats_enable: bool = False,
+        sparse_topk_ratio: float = 0.05,
+        sparse_output_dir: str = None,
+        sparse_report_topk: int = 5
     ) -> None:
         super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, num_gpus, model_size)
         self.valid_start = valid_start
+        self.debug_important_enable = bool(debug_important_enable)
+        self.debug_important_labels = debug_important_labels
+        self.debug_important_positions = debug_important_pos
+        self.debug_important_layer = debug_important_layer
+        self.debug_important_group = debug_important_group
+        self.debug_important_mid_positions = None
+        self.debug_important_cluster_ids = None
+        self.debug_important_out_of_range = None
+
+        self.sparse_stats_enable = bool(sparse_stats_enable)
+        self.sparse_topk_ratio = float(sparse_topk_ratio)
+        self.sparse_output_dir = sparse_output_dir
+        self.sparse_report_topk = int(sparse_report_topk)
+        self.sparse_sum = None
+        self.sparse_count = None
+        if self.sparse_stats_enable:
+            self.sparse_sum = torch.zeros((layer_num, num_heads), dtype=torch.float64)
+            self.sparse_count = torch.zeros((layer_num, num_heads), dtype=torch.int64)
 
         self.static_pattern_start = static_pattern_start
         self.static_pattern_end = static_pattern_end
@@ -297,6 +327,98 @@ class retroinfer_cache(KV_Cache):
             with torch.cuda.device(device_idx):
                 self.mainevents[device_idx] = torch.cuda.Event()
                 self.copyevents[device_idx] = torch.cuda.Event()
+
+    def set_debug_important(self, positions_by_batch, labels):
+        """
+        Set important token positions for hit-rate statistics.
+        positions_by_batch: list[batch] -> list[label] -> list[int positions]
+        labels: list[str]
+        """
+        if not positions_by_batch or not labels:
+            self.debug_important_enable = False
+            self.debug_important_labels = None
+            self.debug_important_positions = None
+            self.debug_important_mid_positions = None
+            self.debug_important_cluster_ids = None
+            self.debug_important_out_of_range = None
+            return
+        self.debug_important_enable = True
+        self.debug_important_labels = labels
+        self.debug_important_positions = positions_by_batch
+        self.debug_important_mid_positions = [
+            [[[] for _ in labels] for _ in range(self.batch_size)]
+            for _ in range(self.layer_num)
+        ]
+        self.debug_important_cluster_ids = [
+            [
+                [[[] for _ in range(self.kv_head)] for _ in labels]
+                for _ in range(self.batch_size)
+            ]
+            for _ in range(self.layer_num)
+        ]
+        self.debug_important_out_of_range = [
+            [[0 for _ in labels] for _ in range(self.batch_size)]
+            for _ in range(self.layer_num)
+        ]
+
+    def _collect_important_cluster_ids(
+        self,
+        layer_idx,
+        batch_idx,
+        valid_start,
+        seq_len,
+        cluster_size_cpu,
+        clusters_cpu
+    ):
+        if not self.debug_important_enable or not self.debug_important_positions:
+            return
+
+        labels = self.debug_important_labels
+        positions_by_label = self.debug_important_positions[batch_idx]
+        if not positions_by_label or not labels:
+            return
+
+        range_start = int(valid_start) + int(self.static_pattern_start)
+        range_end = int(seq_len) - int(self.static_pattern_end)
+        valid_length = max(int(range_end - range_start), 0)
+
+        mid_positions = []
+        out_of_range = []
+        for label_idx, pos_list in enumerate(positions_by_label):
+            mids = []
+            out_cnt = 0
+            for pos in pos_list:
+                if range_start <= pos < range_end:
+                    mids.append(int(pos - range_start))
+                else:
+                    out_cnt += 1
+            mid_positions.append(mids)
+            out_of_range.append(out_cnt)
+            self.debug_important_mid_positions[layer_idx][batch_idx][label_idx] = mids
+            self.debug_important_out_of_range[layer_idx][batch_idx][label_idx] = out_cnt
+
+        if valid_length <= 0:
+            return
+
+        for gdx in range(self.kv_head):
+            token_to_cluster = torch.full(
+                (valid_length,), -1, dtype=torch.int32
+            )
+            for cdx in range(self.n_centroids):
+                size = int(cluster_size_cpu[gdx, cdx].item())
+                if size <= 0:
+                    continue
+                positions = clusters_cpu[gdx, cdx, :size].to(torch.int64)
+                token_to_cluster[positions] = cdx
+
+            for label_idx, mids in enumerate(mid_positions):
+                cluster_ids = []
+                for mp in mids:
+                    if 0 <= mp < valid_length:
+                        cluster_id = int(token_to_cluster[mp].item())
+                        if cluster_id >= 0:
+                            cluster_ids.append(cluster_id)
+                self.debug_important_cluster_ids[layer_idx][batch_idx][label_idx][gdx] = cluster_ids
     
     # decide whether to pre-allocate GPU memory before prefilling
     def pre_allocate_decision(self):
@@ -538,6 +660,16 @@ class retroinfer_cache(KV_Cache):
         # these data will be used to organize the cpu kv
         self.cluster_size_cpu = _cluster_size.cpu().contiguous()    # (group_num, n_centroids)
         self.clusters_cpu = _clusters.cpu().contiguous()            # (group_num, n_centroids, max_cluster_size)
+
+        # collect important token cluster ids for hit-rate analysis
+        self._collect_important_cluster_ids(
+            layer_idx=layer_idx,
+            batch_idx=batch_idx,
+            valid_start=valid_start,
+            seq_len=seq_len,
+            cluster_size_cpu=self.cluster_size_cpu,
+            clusters_cpu=self.clusters_cpu
+        )
         
         if (layer_idx == self.layer_num - 1) and (batch_idx + bsz == self.batch_size):
             self.context += seq_len
@@ -705,6 +837,12 @@ class retroinfer_cache(KV_Cache):
                                self.static_stride, self.list_stride, self.cache_stride,
                                self.execution_stride, self.buffer_size, static_len)
 
+        if self.sparse_stats_enable:
+            self._update_sparse_stats(
+                queries=queries,
+                layer_idx=layer_idx
+            )
+
         # flash attention for retrieve zone and steady zone, merge the estimation zone results at the same time
         attn_out = weighted_flash_decoding(
             queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
@@ -724,6 +862,109 @@ class retroinfer_cache(KV_Cache):
                                 self.buffer_size, static_len)
 
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
+
+    def _update_sparse_stats(self, queries, layer_idx):
+        if self.sparse_sum is None or self.sparse_count is None:
+            return
+        ratio = float(self.sparse_topk_ratio)
+        if ratio <= 0 or ratio > 1:
+            return
+
+        with torch.no_grad():
+            q = queries.view(self.batch_groups, 1, self.group_size, self.head_dim).squeeze(1)
+            k = self.execution_buffer_keys.squeeze(2)
+            valid_lengths = self.valid_lengths
+            device = q.device
+
+            sum_per_group = torch.zeros((self.kv_head, self.group_size), device=device, dtype=torch.float32)
+            count_per_group = torch.zeros((self.kv_head,), device=device, dtype=torch.int64)
+
+            for bg in range(self.batch_groups):
+                vlen = int(valid_lengths[bg].item())
+                if vlen <= 0:
+                    continue
+                k_bg = k[bg, :vlen, :]
+                q_bg = q[bg]
+                scores = torch.matmul(q_bg, k_bg.transpose(0, 1)) * self.RSQRT_DIM
+                attn = torch.softmax(scores, dim=-1)
+                topk = max(1, int(math.ceil(vlen * ratio)))
+                topk_vals = torch.topk(attn, k=topk, dim=-1).values
+                sparse_error = 1.0 - topk_vals.sum(dim=-1)
+                gdx = bg % self.kv_head
+                sum_per_group[gdx] += sparse_error
+                count_per_group[gdx] += 1
+
+            if torch.sum(count_per_group).item() == 0:
+                return
+
+            sum_heads = sum_per_group.reshape(-1).double().cpu()
+            count_heads = count_per_group.view(self.kv_head, 1).expand(self.kv_head, self.group_size).reshape(-1).cpu()
+            self.sparse_sum[layer_idx] += sum_heads
+            self.sparse_count[layer_idx] += count_heads
+
+    def save_sparse_stats(self):
+        if self.sparse_sum is None or self.sparse_count is None:
+            return
+        if torch.sum(self.sparse_count).item() == 0:
+            return
+
+        output_dir = self.sparse_output_dir or os.getcwd()
+        os.makedirs(output_dir, exist_ok=True)
+
+        sparse_sum = self.sparse_sum.numpy()
+        sparse_count = np.maximum(self.sparse_count.numpy(), 1)
+        layer_head = sparse_sum / sparse_count
+        layer_avg = np.mean(layer_head, axis=1)
+
+        np.savetxt(os.path.join(output_dir, "sparse_error_layer_head.csv"), layer_head, delimiter=",")
+        np.savetxt(os.path.join(output_dir, "sparse_error_layer.csv"), layer_avg[None, :], delimiter=",")
+
+        plt.figure(figsize=(max(6, self.num_heads * 0.35), max(4, self.layer_num * 0.25)))
+        plt.imshow(layer_head, aspect="auto", cmap="viridis")
+        plt.colorbar(label="Sparse Error")
+        plt.xlabel("Head")
+        plt.ylabel("Layer")
+        plt.title("Sparse Error Heatmap (Layer x Head)")
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, "sparse_error_layer_head_heatmap.png"), dpi=200)
+        plt.close()
+
+        plt.figure(figsize=(max(6, self.layer_num * 0.25), 2.5))
+        plt.imshow(layer_avg[None, :], aspect="auto", cmap="viridis")
+        plt.colorbar(label="Sparse Error")
+        plt.xlabel("Layer")
+        plt.yticks([])
+        plt.title("Sparse Error Heatmap (Layer)")
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, "sparse_error_layer_heatmap.png"), dpi=200)
+        plt.close()
+
+        plt.figure(figsize=(max(6, self.layer_num * 0.25), 3.0))
+        plt.plot(np.arange(self.layer_num), layer_avg, marker="o", linewidth=1.5)
+        plt.xlabel("Layer")
+        plt.ylabel("Sparse Error")
+        plt.title("Sparse Error by Layer")
+        plt.grid(True, linestyle="--", alpha=0.4)
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, "sparse_error_layer_line.png"), dpi=200)
+        plt.close()
+
+        report_path = os.path.join(output_dir, "sparse_error_report.txt")
+        topk = max(self.sparse_report_topk, 1)
+        sorted_idx = np.argsort(layer_avg)
+        sparse_layers = sorted_idx[:topk].tolist()
+        dense_layers = sorted_idx[::-1][:topk].tolist()
+        with open(report_path, "w", encoding="utf-8") as f:
+            f.write("Sparse Error Report\n")
+            f.write(f"Layers: {self.layer_num}, Heads: {self.num_heads}\n")
+            f.write(f"Top-k ratio: {self.sparse_topk_ratio}\n")
+            f.write(f"Mean: {layer_avg.mean():.6f}, Std: {layer_avg.std():.6f}\n\n")
+            f.write(f"Most sparse layers (lowest error), top {topk}:\n")
+            for ldx in sparse_layers:
+                f.write(f"  Layer {ldx}: {layer_avg[ldx]:.6f}\n")
+            f.write(f"\nMost dense layers (highest error), top {topk}:\n")
+            for ldx in dense_layers:
+                f.write(f"  Layer {ldx}: {layer_avg[ldx]:.6f}\n")
 
     def _prepare_prefill_topk(self):
         """
@@ -791,3 +1032,58 @@ class retroinfer_cache(KV_Cache):
             # GPU -> CPU pinned copy for wave buffer
             self.prefill_cluster_ids[ldx].copy_(cI[..., :self.nprobe], non_blocking=True)
             self._prefill_topk_ready[ldx] = True
+
+            # report hit-rate for important tokens
+            self._report_important_hit_rate(ldx, cI)
+
+    def _report_important_hit_rate(self, layer_idx, cI):
+        if not self.debug_important_enable or not self.debug_important_positions:
+            return
+        if not self.debug_important_labels:
+            return
+
+        labels = self.debug_important_labels
+        group_size = self.group_size
+        kv_head = self.kv_head
+        cI_cpu = cI.detach().cpu()
+
+        for batch_idx in range(self.batch_size):
+            for gdx in range(kv_head):
+                bg = batch_idx * kv_head + gdx
+                selected = set(cI_cpu[bg].tolist())
+
+                label_stats = []
+                total_hit = 0
+                total_total = 0
+                total_in_range = 0
+                total_out = 0
+
+                for label_idx, label in enumerate(labels):
+                    total_positions = len(self.debug_important_positions[batch_idx][label_idx])
+                    in_range = len(self.debug_important_mid_positions[layer_idx][batch_idx][label_idx])
+                    out_range = self.debug_important_out_of_range[layer_idx][batch_idx][label_idx]
+                    cluster_ids = self.debug_important_cluster_ids[layer_idx][batch_idx][label_idx][gdx]
+                    hit = sum(1 for cid in cluster_ids if cid in selected)
+
+                    total_hit += hit
+                    total_total += total_positions
+                    total_in_range += in_range
+                    total_out += out_range
+
+                    rate_total = (hit / total_positions) if total_positions > 0 else 0.0
+                    label_stats.append(
+                        f"{label} hit={hit}/{total_positions} (in={in_range},out={out_range},rate={rate_total:.4f})"
+                    )
+
+                total_rate = (total_hit / total_total) if total_total > 0 else 0.0
+                total_in_rate = (total_hit / total_in_range) if total_in_range > 0 else 0.0
+                summary = (
+                    f"total hit={total_hit}/{total_total} (in={total_in_range},out={total_out},"
+                    f"rate={total_rate:.4f},in_rate={total_in_rate:.4f})"
+                )
+
+                for hdx in range(gdx * group_size, (gdx + 1) * group_size):
+                    print(
+                        f"[Important HitRate] Layer {layer_idx} Batch {batch_idx} Head {hdx} (group {gdx}): "
+                        + " | ".join(label_stats + [summary])
+                    )

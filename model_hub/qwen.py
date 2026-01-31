@@ -237,7 +237,16 @@ class QwenModel(LLM):
                 cache_cluster_num = retroinfer_config["cache_cluster_num"],
                 num_gpus = self.num_gpus,
                 model_size = int(re.search(r'(\d+)[B]', self.model_name).group(1)),
-                prefill_topk_query_window = retroinfer_config.get("prefill_topk_query_window", 8)
+                prefill_topk_query_window = retroinfer_config.get("prefill_topk_query_window", 8),
+                debug_important_enable = retroinfer_config.get("debug_important_enable", False),
+                debug_important_pos = retroinfer_config.get("debug_important_pos", None),
+                debug_important_labels = retroinfer_config.get("debug_important_labels", None),
+                debug_important_layer = retroinfer_config.get("debug_important_layer", 0),
+                debug_important_group = retroinfer_config.get("debug_important_group", 0),
+                sparse_stats_enable = retroinfer_config.get("sparse_stats_enable", False),
+                sparse_topk_ratio = retroinfer_config.get("sparse_topk_ratio", 0.05),
+                sparse_output_dir = retroinfer_config.get("sparse_output_dir", None),
+                sparse_report_topk = retroinfer_config.get("sparse_report_topk", 5)
             )
         else:
             raise ValueError(f"Unsupported attention type: {self.attention_type}")
