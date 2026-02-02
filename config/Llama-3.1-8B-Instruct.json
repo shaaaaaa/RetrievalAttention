@@ -8,6 +8,21 @@
         "nprobe": 150,
         "max_compute_cluster_num": 2048,
         "cache_unit_size": 8,
-        "cache_cluster_num": 450
+        "cache_cluster_num": 450,
+        "profile": {
+            "enable": true,
+            "print_every": 1,
+            "layer_idx": 0,
+            "topk_k": 5,
+            "max_groups": 1,
+            "log_topk": true,
+            "log_scores": false,
+            "sync": true,
+            "use_cuda_events": true,
+            "skip_steps": 0,
+            "prefill": true,
+            "prefill_print_every": 1,
+            "prefill_skip_steps": 0
+        }
     }
 }

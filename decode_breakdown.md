@@ -1,0 +1,22 @@
+| component | percent | group |
+|---|---:|---|
+| topk_gemm | 3.3244 | breakdown |
+| topk_reduce | 4.9105 | breakdown |
+| topk_select | 5.4707 | breakdown |
+| topk_copy | 5.8105 | breakdown |
+| topk_other | 7.1135 | breakdown |
+| es_gather | 2.6062 | breakdown |
+| es_decode | 10.8609 | breakdown |
+| estimation_other | 4.1925 | breakdown |
+| assemble_copy | 3.1068 | breakdown |
+| assemble_other | 2.5839 | breakdown |
+| decode_flash | 7.8181 | breakdown |
+| decode_other | 2.7196 | breakdown |
+| scatter_copy | 2.2747 | breakdown |
+| scatter_other | 2.6968 | breakdown |
+| gap_topk_to_es | 6.5276 | other |
+| gap_es_to_assemble | 11.2293 | other |
+| gap_assemble_to_decode | 1.3168 | other |
+| gap_decode_to_scatter | 1.6986 | other |
+| gap_scatter_to_end | 11.5923 | other |
+| unattributed | 2.1462 | other |
