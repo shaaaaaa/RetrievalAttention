@@ -1,10 +1,8 @@
-import time
 import os
 import math
 import numpy as np
 import matplotlib.pyplot as plt
 import torch
-from termcolor import colored
 
 
 class LLM:
@@ -177,33 +175,15 @@ class LLM:
         outputs_ids = []    # multi iteration, multi request
         output_ids = []     # single iteration, multi request
         
-        print("Start prefilling ...")
-        torch.cuda.synchronize()
-        prefill_start = time.time()
-
         logits = self.prefill_forward(inputs_ids=inputs_ids)
         output_ids = logits.argmax(dim=-1)
         outputs_ids.append(output_ids)
         self.move()
 
-        torch.cuda.synchronize()
-        prefill_end = time.time()
-        print(colored(f"Prefilling latency: {round((prefill_end - prefill_start), 4)} s\n", 'green'))
-
-        print("Start decoding ...")
-        decode_start = time.time()
-
         for _ in range(self.max_new_length-1):
             logits = self.decode_forward(inputs_ids=output_ids)
             output_ids = logits.argmax(dim=-1)
             outputs_ids.append(output_ids)
-
-        decode_end = time.time()
-        print(colored(
-            f"Decoding latency: {round((decode_end - decode_start) * 1000 / (self.max_new_length - 1), 2)} ms/step, "
-            f"Throughput: {round(self.batch_size * (self.max_new_length - 1) / (decode_end - decode_start), 2)} tokens/s\n",
-            'green'
-        ))
         
         outputs_ids = torch.cat(outputs_ids, dim=-1).tolist()
         
@@ -285,42 +265,24 @@ class LLM:
                         variants.append("\n\n" + text)
 
                 found_positions = None
-                matched_count = 0
-                used_fuzzy = False
-                best_offset = None
                 for variant in variants:
                     pattern_ids = tokenizer.encode(variant, add_special_tokens=False)
                     if not pattern_ids:
                         continue
                     found_positions = self._find_subsequence_positions(seq, pattern_ids)
                     if found_positions:
-                        matched_count = len(found_positions)
                         break
 
                 if not found_positions and name == "prefix":
                     pattern_ids = tokenizer.encode(text, add_special_tokens=False)
                     if pattern_ids:
                         max_window = min(len(seq), max(len(pattern_ids) * 2, len(pattern_ids) + 128))
-                        found_positions, matched_count, best_offset = self._find_best_alignment_positions(
+                        found_positions, _, _ = self._find_best_alignment_positions(
                             seq, pattern_ids, max_window=max_window
                         )
-                        used_fuzzy = True
 
                 if not found_positions:
                     found_positions = []
-                    print(f"[Important Tokens] Batch {bdx}: label '{name}' not found in input_ids.")
-                else:
-                    total_tokens = len(found_positions)
-                    if used_fuzzy:
-                        print(
-                            f"[Important Tokens] Batch {bdx}: label '{name}' partial matched "
-                            f"{matched_count}/{total_tokens} tokens (best_offset={best_offset})."
-                        )
-                    else:
-                        print(
-                            f"[Important Tokens] Batch {bdx}: label '{name}' matched "
-                            f"{len(found_positions)} tokens."
-                        )
                 batch_positions.append(found_positions)
             positions_by_batch.append(batch_positions)
 
@@ -357,19 +319,9 @@ class LLM:
         del attention_masks
         torch.cuda.empty_cache()
 
-        important_info = None
-        if attention_type == "RetroInfer":
-            important_info = self._compute_important_positions(inputs_ids)
-
-        print("Allocate GPU buffers and CPU pin memory ...\n")
         self.init_kv_cache(input_length, valid_start, attn_config)
-        if attention_type == "RetroInfer" and important_info and hasattr(self.kv_cache, "set_debug_important"):
-            labels, positions_by_batch = important_info
-            self.kv_cache.set_debug_important(positions_by_batch, labels)
 
         outputs = self.inference(inputs_ids)
-        if attention_type == "RetroInfer" and hasattr(self.kv_cache, "save_sparse_stats"):
-            self.kv_cache.save_sparse_stats()
 
         return outputs
 

@@ -156,9 +156,15 @@ __device__ __forceinline__ void chunk_gather_copy_kernel(
     // if some of the chunk data is no need to copy, threads for those positions just skip them.
 
     int64_t bid_64 = bid; // need to cast to int64_t to make sure index not overflow.
-    int64_t src_base = bid_64 * (int64_t)src_size_per_group * BLOCK_SIZE_CP;
+    // src_size_per_group and dst_size_per_group are in vector units
+    // Multiply by VECTOR_SIZE_CP to convert to T element units
+    int64_t src_base = bid_64 * (int64_t)src_size_per_group * VECTOR_SIZE_CP;
     int64_t dst_base = bid_64 * (int64_t)dst_size_per_group * VECTOR_SIZE_CP;
     dst_base += dst_start * VECTOR_SIZE_CP;
+    
+    // Compute buffer limits to prevent out-of-bounds access
+    int64_t src_limit = (bid_64 + 1) * (int64_t)src_size_per_group * VECTOR_SIZE_CP;
+    int64_t dst_limit = (bid_64 + 1) * (int64_t)dst_size_per_group * VECTOR_SIZE_CP;
 
     int offset_idx = -1;
 
@@ -172,29 +178,31 @@ __device__ __forceinline__ void chunk_gather_copy_kernel(
         if (threadIdx.x >= size_thread_map[cpy_size])   // skip this thread for this chunk
             continue;
                 
-        // compute src and dst offset
+        // compute src and dst offset (src_index is chunk-level index, dst_index is vector-level index)
         int64_t src_offset = src_base + src_index[offset_idx] * BLOCK_SIZE_CP + threadIdx.x;
         int64_t dst_offset = dst_base + dst_index[offset_idx] * VECTOR_SIZE_CP + threadIdx.x;
         // stronger diagnostics: check chunk offsets before access
         if (threadIdx.x == 0 && offset_idx < 8) {
-            int si = src_index[offset_idx];
-            int di = dst_index[offset_idx];
+            int si = src_index[offset_idx];  // chunk-level index
+            int di = dst_index[offset_idx];  // vector-level index
             int cs = src_cpy_size[offset_idx];
             long long src_elem = src_base + (int64_t)si * BLOCK_SIZE_CP + threadIdx.x;
-            long long dst_elem = dst_base + (int64_t)dst_index[offset_idx] * VECTOR_SIZE_CP + threadIdx.x;
+            long long dst_elem = dst_base + (int64_t)di * VECTOR_SIZE_CP + threadIdx.x;
+            // src_index is chunk-level, so max valid is src_size_per_group / CHUNK_SIZE
+            int max_chunk_idx = src_size_per_group / CHUNK_SIZE;
             if (si < 0 || cs < 0) {
                 printf("[GPU-err] chunk_gather_copy_kernel BAD params bid=%d off=%d src_index=%d dst_index=%d src_cpy_size=%d src_size=%d dst_start=%d\n",
                        bid, offset_idx, si, di, cs, src_size_per_group, dst_start);
                 retro_log_diag(bid, blockIdx.x, threadIdx.x, offset_idx, si, src_elem, dst_elem);
-            } else if (si >= src_size_per_group) {
-                printf("[GPU-err] chunk_gather_copy_kernel OOB src_index=%d src_size=%d bid=%d off=%d\n", si, src_size_per_group, bid, offset_idx);
+            } else if (si >= max_chunk_idx) {
+                printf("[GPU-err] chunk_gather_copy_kernel OOB src_index=%d max_chunk=%d bid=%d off=%d\n", si, max_chunk_idx, bid, offset_idx);
                 retro_log_diag(bid, blockIdx.x, threadIdx.x, offset_idx, si, src_elem, dst_elem);
-            } else if (si >= src_size_per_group - DIAG_RANGE) {
-                printf("[GPU-warn] chunk_gather_copy_kernel near-bound src_index=%d src_size=%d bid=%d off=%d\n", si, src_size_per_group, bid, offset_idx);
             }
         }
-        // copy data
-        dst[dst_offset] = src[src_offset];
+        // copy data with bounds check to prevent illegal memory access
+        if (src_offset < src_limit && dst_offset < dst_limit) {
+            dst[dst_offset] = src[src_offset];
+        }
     }
 }
 
@@ -225,6 +233,10 @@ __device__ __forceinline__ void chunk_gather_copy_with_vector_indices_kernel(
     int64_t src_base = bid_64 * (int64_t)src_size_per_group * VECTOR_SIZE_CP;
     int64_t dst_base = bid_64 * (int64_t)dst_size_per_group * VECTOR_SIZE_CP;
     dst_base += dst_start * VECTOR_SIZE_CP;
+    
+    // Compute buffer limits to prevent out-of-bounds access
+    int64_t src_limit = src_base + (int64_t)src_size_per_group * VECTOR_SIZE_CP;
+    int64_t dst_limit = dst_base + (int64_t)dst_size_per_group * VECTOR_SIZE_CP;
 
     int offset_idx = -1;
 
@@ -258,8 +270,10 @@ __device__ __forceinline__ void chunk_gather_copy_with_vector_indices_kernel(
                 printf("[GPU-warn] chunk_gather_copy_with_vector_indices near-bound src_index=%d src_size=%d bid=%d off=%d\n", si, src_size_per_group, bid, offset_idx);
             }
         }
-        // copy data
-        dst[dst_offset] = src[src_offset];
+        // copy data with bounds check to prevent illegal memory access
+        if (src_offset < src_limit && dst_offset < dst_limit) {
+            dst[dst_offset] = src[src_offset];
+        }
     }
 }
 
@@ -342,17 +356,45 @@ __global__ void concat_gather_copy(
 
     // the first block copy data from src1
     if (split_id == 0) {
+        if (threadIdx.x == 0 && (bid == 0 || bid == 1)) {
+            printf("[GPU-DEBUG-V2] copy from src1: src1_size_per_group=%d dst_size_per_group=%d src1_cpy_num=%d\n",
+                   src1_size_per_group, dst_size_per_group, src1_cpy_num);
+        }
         vector_copy_kernel(src_keys1, dst_keys, src1_size_per_group, dst_size_per_group, src1_cpy_num, bid);
         vector_copy_kernel(src_values1, dst_values, src1_size_per_group, dst_size_per_group, src1_cpy_num, bid);
 
         // number of vectors need to be copy from src2
-        int src2_cpy_vector_num = src2_cpy_chunk_num == 0 ? 0 : (dst_index2[bid * index_size + src2_cpy_chunk_num - 1] + 
-                                                                src2_cpy_size[bid * index_size + src2_cpy_chunk_num - 1]);
+        int src2_cpy_vector_num = 0;
+        if (src2_cpy_chunk_num > 0) {
+            int last_idx = bid * index_size + src2_cpy_chunk_num - 1;
+            if (threadIdx.x == 0 && (bid == 0 || bid == 1)) {
+                printf("[GPU-DEBUG-V2] src2 last chunk: last_idx=%d last_dst_index=%d last_src_cpy_size=%d\n",
+                       last_idx, dst_index2[last_idx], src2_cpy_size[last_idx]);
+            }
+            src2_cpy_vector_num = dst_index2[last_idx] + src2_cpy_size[last_idx];
+        }
+        
         // number of vectors need to be copy from src3
-        int src3_cpy_vector_num = src3_cpy_chunk_num == 0 ? 0 : (dst_index3[bid * index_size + src3_cpy_chunk_num - 1] + 
-                                                                src3_cpy_size[bid * index_size + src3_cpy_chunk_num - 1]);
+        int src3_cpy_vector_num = 0;
+        if (src3_cpy_chunk_num > 0) {
+            int last_idx = bid * index_size + src3_cpy_chunk_num - 1;
+            if (threadIdx.x == 0 && (bid == 0 || bid == 1)) {
+                printf("[GPU-DEBUG-V2] src3 last chunk: last_idx=%d last_dst_index=%d last_src_cpy_size=%d\n",
+                       last_idx, dst_index3[last_idx], src3_cpy_size[last_idx]);
+            }
+            src3_cpy_vector_num = dst_index3[last_idx] + src3_cpy_size[last_idx];
+        }
+        
         // total number of vectors need to be copy for this group
-        valid_vector_num[bid] = src1_cpy_num + src2_cpy_vector_num + src3_cpy_vector_num;
+        int total_valid = src1_cpy_num + src2_cpy_vector_num + src3_cpy_vector_num;
+        valid_vector_num[bid] = total_valid;
+        
+        // Add detailed logging for valid_vector_num calculation
+        if (threadIdx.x == 0 && (bid == 0 || bid == 1)) {
+            printf("[GPU-DEBUG-V2] bid=%d: src1=%d src2_vec=%d src3_vec=%d total=%d dst_size_per_group=%d OVERFLOW=%s\n",
+                   bid, src1_cpy_num, src2_cpy_vector_num, src3_cpy_vector_num, total_valid, dst_size_per_group,
+                   (total_valid > dst_size_per_group) ? "YES" : "NO");
+        }
     
     // the rest blocks copy data from src2 and src3
     } else {
@@ -385,6 +427,11 @@ __global__ void concat_gather_copy(
             int start = split_id * split_chunk;
             int number = min(split_chunk, src2_cpy_chunk_num - start);
 
+            if (threadIdx.x == 0 && (bid == 0 || bid == 1)) {
+                printf("[GPU-DEBUG-V2] SRC2 copy: split_id=%d start=%d number=%d src2_cpy_chunk_num=%d\n",
+                       split_id, start, number, src2_cpy_chunk_num);
+            }
+
             // copy indices to shared memory
             int index_offset = bid * index_size + start;
             for (int idx = threadIdx.x; idx < number; idx += BLOCK_SIZE_CP) {
@@ -403,6 +450,12 @@ __global__ void concat_gather_copy(
                     int cs = src_cpy_size[i];
                     long long src_elem = (bid * (int64_t)src2_size_per_group * VECTOR_SIZE_CP) + (int64_t)si * VECTOR_SIZE_CP;
                     long long dst_elem = (bid * (int64_t)dst_size_per_group * VECTOR_SIZE_CP) + (int64_t)dst_index[i] * VECTOR_SIZE_CP;
+                    
+                    if ((bid == 0 || bid == 1)) {
+                        printf("[GPU-DEBUG-V2] SRC2[%d]: src_idx=%d dst_idx=%d copy_size=%d src2_size=%d dst_size=%d\n",
+                               i, si, di, cs, src2_size_per_group, dst_size_per_group);
+                    }
+                    
                     if (si < 0 || cs < 0) {
                         printf("[GPU-err] src2 BAD: bid=%d start=%d idx=%d src_index=%d dst_index=%d src_cpy_size=%d src2_size_per_group=%d\n",
                                bid, start, i, si, di, cs, src2_size_per_group);

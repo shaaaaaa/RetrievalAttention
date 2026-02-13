@@ -23,6 +23,10 @@ def generate_config(
     # default retrieve infer configs
     n_segments=None,
 ):
+    def round_up(value: int, multiple: int) -> int:
+        if multiple <= 1:
+            return int(value)
+        return int(((value + multiple - 1) // multiple) * multiple)
     aprox_cluster_size = 16
 
     CONFIG_DIR = os.path.join(PROJECT_ROOT, "config")
@@ -42,15 +46,20 @@ def generate_config(
         upper = lower + (n_segments*32)
         n_clusters = lower if abs(n_clusters - lower) <= abs(n_clusters - upper) else upper
     
+    # round probe and compute clusters to CHUNK_SIZE(8) to match CUDA kernels
     nprobe = max(1, int(n_clusters*budget_ratio))
+    nprobe = min(n_clusters, round_up(nprobe, 8))
     print(f"context_len: {context_len}, n_clusters: {n_clusters}, nprobe: {nprobe}, n_segments: {n_segments}")
 
     if attn_type == 'RetroInfer':
         original_config[attn_type]['n_centroids'] = n_clusters
         original_config[attn_type]['n_segment'] = n_segments
         original_config[attn_type]['nprobe'] = nprobe
-        original_config[attn_type]['cache_cluster_num'] = int(nprobe*3)
-        original_config[attn_type]['max_compute_cluster_num'] = int(n_clusters*estimate_ratio) + nprobe
+        original_config[attn_type]['cache_cluster_num'] = round_up(int(nprobe*3), 8)
+        max_compute_cluster_num = int(n_clusters*estimate_ratio) + nprobe
+        max_compute_cluster_num = min(n_clusters, round_up(max_compute_cluster_num, 8))
+        max_compute_cluster_num = max(max_compute_cluster_num, nprobe)
+        original_config[attn_type]['max_compute_cluster_num'] = max_compute_cluster_num
 
         print(original_config[attn_type])
     

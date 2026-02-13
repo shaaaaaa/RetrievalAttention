@@ -1,3 +1,43 @@
+#!/bin/bash
+# Minimal models config for reproducer runs in CI/dev
+MODEL_SELECT() {
+    # Return: MODEL_NAME:MODEL_TEMPLATE_TYPE:MODEL_FRAMEWORK:TOKENIZER_PATH:TOKENIZER_TYPE
+    local name="$1"
+    local MODEL_PATH MODEL_TEMPLATE_TYPE MODEL_FRAMEWORK TOKENIZER_PATH TOKENIZER_TYPE
+
+    case "$name" in
+        qwen2.5-7b)
+            MODEL_PATH="Qwen/Qwen2.5-7B-Instruct"
+            MODEL_TEMPLATE_TYPE="meta-chat"
+            MODEL_FRAMEWORK="hf"
+            ;;
+        llama-3-8b-1048k)
+            MODEL_PATH="gradientai/Llama-3-8B-Instruct-Gradient-1048k"
+            MODEL_TEMPLATE_TYPE="meta-chat"
+            MODEL_FRAMEWORK="hf"
+            ;; 
+        llama-3.1-8b)
+            MODEL_PATH="meta-llama/Llama-3.1-8B-Instruct"
+            MODEL_TEMPLATE_TYPE="meta-chat"
+            MODEL_FRAMEWORK="hf"
+            ;;
+        qwen2.5-72b)
+            MODEL_PATH="Qwen/Qwen2.5-72B-Instruct"
+            MODEL_TEMPLATE_TYPE="meta-chat"
+            MODEL_FRAMEWORK="hf"
+            ;;
+        *)
+            # Fallback: return minimal tuple using provided name
+            echo "${name}:default:local:./tokenizer:basic"
+            return
+            ;;
+    esac
+
+    TOKENIZER_PATH=${MODEL_PATH}
+    TOKENIZER_TYPE="hf"
+
+    echo "${MODEL_PATH}:${MODEL_TEMPLATE_TYPE}:${MODEL_FRAMEWORK}:${TOKENIZER_PATH}:${TOKENIZER_TYPE}"
+}
 # Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -43,4 +83,21 @@ MODEL_SELECT() {
     TOKENIZER_TYPE="hf"
 
     echo "$MODEL_PATH:$MODEL_TEMPLATE_TYPE:$MODEL_FRAMEWORK:$TOKENIZER_PATH:$TOKENIZER_TYPE"
+}
+
+# Fallback: if a model isn't matched above, return a minimal default tuple
+MODEL_SELECT_FALLBACK() {
+    local m=$1
+    echo "$m:default:local:./tokenizer:basic"
+}
+
+# Wrap original MODEL_SELECT to ensure non-empty output
+_orig_MODEL_SELECT() { MODEL_SELECT "$@"; }
+MODEL_SELECT() {
+    local out
+    out="$(_orig_MODEL_SELECT "$@")"
+    if [ -z "$out" ]; then
+        out=$(MODEL_SELECT_FALLBACK "$@")
+    fi
+    echo "$out"
 }

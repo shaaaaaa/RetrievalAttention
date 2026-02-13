@@ -1,3 +1,9 @@
+#!/bin/bash
+# Minimal tasks config for reproducer runs in CI/dev
+# Define a variable named after the benchmark (e.g., 'synthetic') so the runner's
+# `declare -n TASKS=$BENCHMARK` check succeeds.
+
+synthetic=1
 # Copyright (c) 2024, NVIDIA CORPORATION.  All rights reserved.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");

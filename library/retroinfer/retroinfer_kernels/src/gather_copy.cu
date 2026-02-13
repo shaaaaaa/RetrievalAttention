@@ -126,6 +126,7 @@ void gather_copy_and_concat(
     int offset_length,
     int copy_vectors1           // number of vectors need to copy from data1
 ) {
+    printf("version 1.0 \n");
     const int blockSize = BLOCK_SIZE_CP;
     const int numBlocks = groups * SPLIT_FACTOR;
     const int maxSMBytes = (CHUNK_SIZE + 1 + offset_length * 3) * sizeof(int);
@@ -182,8 +183,37 @@ void gather_copy_and_concat(
 
     int* valid_lengths_ptr = reinterpret_cast<int*>(valid_lengths.data_ptr<int32_t>());
     
+    // [DEBUG_V2_BUILD] Version marker for detecting old vs new build
+    printf("[GATHER_COPY_V2] BUILD_VERSION=20260212_DETAILED_DEBUG\n");
+    printf("[GATHER_COPY_PARAMS] groups=%d data_length1=%d data_length2=%d data_length3=%d buffer_length=%d offset_length=%d copy_vectors1=%d\n",
+           groups, data_length1, data_length2, data_length3, buffer_length, offset_length, copy_vectors1);
+    printf("[GATHER_COPY_PARAMS] blockSize=%d numBlocks=%d maxSMBytes=%d CHUNK_SIZE=%d\n",
+           blockSize, numBlocks, maxSMBytes, CHUNK_SIZE);
+    printf("[GATHER_COPY_PTRS] key_data_ptr1=%p key_data_ptr2=%p key_data_ptr3=%p key_buffer_ptr=%p\n",
+           key_data_ptr1, key_data_ptr2, key_data_ptr3, key_buffer_ptr);
+    printf("[GATHER_COPY_PTRS] value_data_ptr1=%p value_data_ptr2=%p value_data_ptr3=%p value_buffer_ptr=%p\n",
+           value_data_ptr1, value_data_ptr2, value_data_ptr3, value_buffer_ptr);
+    
+    // Check first element of index arrays
+
+    printf("[sha] %p, %p, %p, %p\n",data_offsets_ptr2 , data_copy_sizes_ptr2, buffer_offsets_ptr2, copy_chunks_ptr2);
+    int a = data_offsets_ptr2[0];
+    printf("[sha] 1 data_offsets=%d\n", a);
+    a = data_copy_sizes_ptr2[0];
+    printf("[sha] 2 data_copy_sizes=%d\n", a);
+    a = buffer_offsets_ptr2[0];
+    printf("[sha] 3 buffer_offsets=%d\n", a);
+    a = copy_chunks_ptr2[0];
+    printf("[sha] 4 copy_chunks=%d\n", a);
+
+    printf("[GATHER_COPY_INDICES] data_offsets2[0]=%d data_copy_sizes2[0]=%d buffer_offsets2[0]=%d copy_chunks2[0]=%d\n",
+           data_offsets_ptr2[0], data_copy_sizes_ptr2[0], buffer_offsets_ptr2[0], copy_chunks_ptr2[0]);
+    printf("[GATHER_COPY_INDICES] data_offsets3[0]=%d data_copy_sizes3[0]=%d buffer_offsets3[0]=%d copy_chunks3[0]=%d\n",
+           data_offsets_ptr3[0], data_copy_sizes_ptr3[0], buffer_offsets_ptr3[0], copy_chunks_ptr3[0]);
+    
     cudaStream_t stream = at::cuda::getCurrentCUDAStream();
     cudaFuncSetAttribute(concat_gather_copy<PTYPE>, cudaFuncAttributeMaxDynamicSharedMemorySize, maxSMBytes);
+    printf("[GATHER_COPY_LAUNCH] About to launch concat_gather_copy kernel\n");
     concat_gather_copy<PTYPE><<<numBlocks, blockSize, maxSMBytes, stream>>>(
         key_data_ptr1, 
         key_data_ptr2,
@@ -193,10 +223,10 @@ void gather_copy_and_concat(
         value_data_ptr2,
         value_data_ptr3,
         value_buffer_ptr,
-        data_length1*128,
-        data_length2*128,
-        data_length3*CHUNK_SIZE*128,
-        buffer_length*128,
+        data_length1,
+        data_length2,
+        data_length3*CHUNK_SIZE,
+        buffer_length,
         copy_vectors1,
         offset_length,
         data_offsets_ptr2,
@@ -282,6 +312,62 @@ void gather_copy_and_scatter(
     );
 }
 
+// Host helpers to clear and fetch device diagnostic buffer
+void retro_clear_diag() {
+    int zero = 0;
+    cudaError_t err = cudaMemcpyToSymbol(retro_diag_pos, &zero, sizeof(int));
+    if (err != cudaSuccess) {
+        printf("[HOST-err] cudaMemcpyToSymbol retro_diag_pos failed: %s\n", cudaGetErrorString(err));
+    }
+}
+
+torch::Tensor retro_get_diag() {
+    int host_pos = 0;
+    // Use cudaGetSymbolAddress + cudaMemcpy to improve robustness after kernel aborts
+    void* dev_pos_ptr = nullptr;
+    cudaError_t err = cudaGetSymbolAddress(&dev_pos_ptr, retro_diag_pos);
+    if (err != cudaSuccess || dev_pos_ptr == nullptr) {
+        printf("[HOST-err] cudaGetSymbolAddress retro_diag_pos failed: %s\n", cudaGetErrorString(err));
+        return torch::empty({0,7}, torch::kLong).to(at::kCPU);
+    }
+    err = cudaMemcpy(&host_pos, dev_pos_ptr, sizeof(int), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        printf("[HOST-err] cudaMemcpy dev_pos_ptr->host_pos failed: %s\n", cudaGetErrorString(err));
+        return torch::empty({0,7}, torch::kLong).to(at::kCPU);
+    }
+    int n = host_pos;
+    if (n <= 0) return torch::empty({0,7}, torch::kLong).to(at::kCPU);
+
+    // copy entries to host
+    std::vector<RetroDiagEntry> host_buf(n);
+    void* dev_buf_ptr = nullptr;
+    err = cudaGetSymbolAddress(&dev_buf_ptr, retro_diag_buf);
+    if (err != cudaSuccess || dev_buf_ptr == nullptr) {
+        printf("[HOST-err] cudaGetSymbolAddress retro_diag_buf failed: %s\n", cudaGetErrorString(err));
+        return torch::empty({0,7}, torch::kLong).to(at::kCPU);
+    }
+    err = cudaMemcpy(host_buf.data(), dev_buf_ptr, n * sizeof(RetroDiagEntry), cudaMemcpyDeviceToHost);
+    if (err != cudaSuccess) {
+        printf("[HOST-err] cudaMemcpy dev_buf_ptr->host_buf failed: %s\n", cudaGetErrorString(err));
+        return torch::empty({0,7}, torch::kLong).to(at::kCPU);
+    }
+
+    // create tensor and fill
+    auto options = torch::TensorOptions().dtype(torch::kLong).device(torch::kCPU);
+    torch::Tensor out = torch::empty({n, 7}, options);
+    auto out_acc = out.accessor<int64_t,2>();
+    for (int i = 0; i < n; ++i) {
+        out_acc[i][0] = host_buf[i].bid;
+        out_acc[i][1] = host_buf[i].blockx;
+        out_acc[i][2] = host_buf[i].threadx;
+        out_acc[i][3] = host_buf[i].offset_idx;
+        out_acc[i][4] = host_buf[i].src_idx;
+        out_acc[i][5] = host_buf[i].src_addr;
+        out_acc[i][6] = host_buf[i].dst_addr;
+    }
+    return out;
+}
+
 
 namespace py = pybind11;
 
@@ -303,4 +389,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     py::arg("key_data"), py::arg("key_buffer"), py::arg("value_data"), py::arg("value_buffer"),
     py::arg("s_offsets"), py::arg("copy_sizes"), py::arg("d_offsets"), py::arg("copy_chunks"),
     py::arg("groups"), py::arg("data_length"), py::arg("buffer_length"), py::arg("offset_length"), py::arg("s_copy_start"));
+
+    m.def("retro_clear_diag", &retro_clear_diag, "Clear device diagnostic buffer (CUDA)");
+    m.def("retro_get_diag", &retro_get_diag, "Get device diagnostic buffer as tensor (CPU) -> shape (N,7) [bid,block,thread,offset,src_idx,src_addr,dst_addr]");
 }

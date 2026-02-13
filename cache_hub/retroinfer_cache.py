@@ -1,10 +1,13 @@
 import math
+import threading
 import os
+import time
 import torch
 import numpy as np
 import matplotlib.pyplot as plt
 from retroinfer_kernels import ThreadPool, WaveBufferCPU
 from retroinfer_kernels import gather_copy_and_concat, gather_copy_and_scatter, gather_copy_vectors, batch_gemm_softmax
+# diagnostic helpers are imported lazily to avoid import-time failures
 
 from .cache import KV_Cache
 from .kmeans import segment_k_means
@@ -55,6 +58,22 @@ class retroinfer_cache(KV_Cache):
         sparse_report_topk: int = 5
     ) -> None:
         super().__init__(layer_num, batch_size, max_length, num_key_value_heads, num_heads, head_dim, dtype, layer_mapping, num_gpus, model_size)
+        # Enable defensive clamping for indices to avoid illegal memory access.
+        # Can be disabled by setting RETROINFER_SAFE=0 in the environment.
+        self.safe_mode = os.environ.get("RETROINFER_SAFE", "1") != "0"
+        # Enable debug logs and sync points for error localization.
+        self.debug_mode = os.environ.get("RETROINFER_DEBUG", "0") != "0"
+        # Move index tensors to GPU before CUDA kernels to avoid host-pointer access.
+        # Can be disabled by setting RETROINFER_INDEX_GPU=0 in the environment.
+        self.index_on_gpu = os.environ.get("RETROINFER_INDEX_GPU", "1") != "0"
+        # Verify host-memory access issue: copy list_kv to GPU before kernel.
+        # Enable via RETROINFER_LIST_GPU=1. Keep off by default.
+        self.list_on_gpu = os.environ.get("RETROINFER_LIST_GPU", "0") == "1"
+        self._index_gpu_buffers = {}
+        self._list_gpu_buffers = {}
+        # diag watcher controls
+        self._diag_watcher_started = False
+        self._diag_watcher_stop = False
         self.valid_start = valid_start
         self.debug_important_enable = bool(debug_important_enable)
         self.debug_important_labels = debug_important_labels
@@ -328,6 +347,444 @@ class retroinfer_cache(KV_Cache):
                 self.mainevents[device_idx] = torch.cuda.Event()
                 self.copyevents[device_idx] = torch.cuda.Event()
 
+        # start background diag watcher if debug mode is enabled
+        if self.debug_mode and not self._diag_watcher_started:
+            self._diag_watcher_started = True
+            t = threading.Thread(target=self._diag_watcher, daemon=True)
+            t.start()
+
+
+    def _debug_log(self, message: str):
+        if self.debug_mode:
+            print(f"[RetroInfer][debug] {message}", flush=True)
+
+    def _diag_watcher(self):
+        """
+        Background thread that periodically polls the device diagnostic buffer
+        and saves it to disk when entries are observed. Runs only in debug_mode.
+        """
+        try:
+            while not self._diag_watcher_stop:
+                try:
+                    diag = self._get_device_diag()
+                    if diag is not None and hasattr(diag, 'numel') and diag.numel() > 0:
+                        try:
+                            diag_fname = os.path.join(os.getcwd(), f"retroinfer_device_diag_pid{os.getpid()}_watch_{int(time.time())}.npz")
+                            np.savez_compressed(diag_fname, diag=diag.numpy())
+                            self._debug_log(f"diag_watcher wrote device diag to {diag_fname}")
+                            # once we captured diagnostics, stop watching
+                            break
+                        except Exception:
+                            self._debug_log("diag_watcher failed to persist device diag")
+                except Exception:
+                    pass
+                time.sleep(0.5)
+        except Exception:
+            pass
+
+    def _debug_tensor_stats(self, name: str, tensor: torch.Tensor):
+        if not self.debug_mode:
+            return
+        try:
+            shape = tuple(tensor.shape)
+            dtype = tensor.dtype
+            device = tensor.device
+            if tensor.numel() == 0:
+                self._debug_log(f"{name}: empty shape={shape} dtype={dtype} device={device}")
+                return
+            tmin = tensor.min().item()
+            tmax = tensor.max().item()
+            self._debug_log(f"{name}: shape={shape} dtype={dtype} device={device} min={tmin} max={tmax}")
+        except Exception as exc:
+            self._debug_log(f"{name}: stats failed: {exc}")
+
+    def _clear_device_diag(self):
+        try:
+            from retroinfer_kernels import retro_clear_diag
+            retro_clear_diag()
+        except Exception:
+            pass
+
+    def _get_device_diag(self):
+        try:
+            from retroinfer_kernels import retro_get_diag
+            return retro_get_diag()
+        except Exception:
+            return None
+
+    def _get_index_gpu_buffers(self, layer_idx: int, device: str):
+        if not self.index_on_gpu:
+            return None
+        buffers = self._index_gpu_buffers.get(layer_idx)
+        if buffers is not None:
+            return buffers
+        buffers = {
+            "miss_unit_idices": torch.empty_like(self.miss_unit_idices[layer_idx], device=device),
+            "miss_unit_sizes": torch.empty_like(self.miss_unit_sizes[layer_idx], device=device),
+            "miss_unit_sizes_cumsum": torch.empty_like(self.miss_unit_sizes_cumsum[layer_idx], device=device),
+            "miss_num_units": torch.empty_like(self.miss_num_units[layer_idx], device=device),
+            "hit_unit_idices": torch.empty_like(self.hit_unit_idices[layer_idx], device=device),
+            "hit_unit_sizes": torch.empty_like(self.hit_unit_sizes[layer_idx], device=device),
+            "hit_unit_sizes_cumsum": torch.empty_like(self.hit_unit_sizes_cumsum[layer_idx], device=device),
+            "hit_num_units": torch.empty_like(self.hit_num_units[layer_idx], device=device),
+            "update_buffer_indices": torch.empty_like(self.update_buffer_indices[layer_idx], device=device),
+            "update_unit_sizes": torch.empty_like(self.update_unit_sizes[layer_idx], device=device),
+            "update_cache_indices": torch.empty_like(self.update_cache_indices[layer_idx], device=device),
+            "update_num_units": torch.empty_like(self.update_num_units[layer_idx], device=device),
+        }
+        self._index_gpu_buffers[layer_idx] = buffers
+        return buffers
+
+    # call device diag helpers before kernel launch to reset state
+    def _prepare_device_diag(self):
+        if self.debug_mode:
+            self._debug_log("Clearing device diagnostic buffer")
+        self._clear_device_diag()
+
+    def _get_list_gpu_buffers(self, layer_idx: int, device: str):
+        if not self.list_on_gpu:
+            return None
+        buffers = self._list_gpu_buffers.get(layer_idx)
+        if buffers is not None:
+            return buffers
+        buffers = {
+            "list_keys": torch.empty_like(self.list_keys[layer_idx], device=device),
+            "list_values": torch.empty_like(self.list_values[layer_idx], device=device),
+        }
+        self._list_gpu_buffers[layer_idx] = buffers
+        return buffers
+
+    def _clamp_copy_indices(self, layer_idx: int):
+        if not self.safe_mode:
+            return
+        # Clamp indices/sizes used by CUDA gather kernels to valid ranges.
+        list_max = max(int(self.list_stride) - 1, 0)
+        cache_max = max(int(self.cache_stride) - 1, 0)
+        buf_max = max(int(self.buffer_size * self.page_size), 0)
+        page_max = max(int(self.page_size), 0)
+        units_max = max(int(self.buffer_size), 0)
+
+        self.miss_unit_idices[layer_idx].clamp_(min=0, max=list_max)
+        self.hit_unit_idices[layer_idx].clamp_(min=0, max=cache_max)
+        self.miss_unit_sizes[layer_idx].clamp_(min=0, max=page_max)
+        self.hit_unit_sizes[layer_idx].clamp_(min=0, max=page_max)
+        # Ensure src2 (list) copy size does not exceed list bounds.
+        miss_max_src = list_max - self.miss_unit_idices[layer_idx]
+        miss_max_src.clamp_(min=0)
+        torch.minimum(
+            self.miss_unit_sizes[layer_idx],
+            miss_max_src,
+            out=self.miss_unit_sizes[layer_idx],
+        )
+        # Recompute cumsum to avoid inconsistent offsets.
+        miss_sizes = self.miss_unit_sizes[layer_idx].to(torch.int64)
+        hit_sizes = self.hit_unit_sizes[layer_idx].to(torch.int64)
+        miss_cumsum = torch.cumsum(miss_sizes, dim=1) - miss_sizes
+        hit_cumsum = torch.cumsum(hit_sizes, dim=1) - hit_sizes
+        if buf_max >= 0:
+            miss_max_allowed = (buf_max - miss_sizes).clamp(min=0)
+            hit_max_allowed = (buf_max - hit_sizes).clamp(min=0)
+            miss_cumsum = torch.minimum(miss_cumsum, miss_max_allowed)
+            hit_cumsum = torch.minimum(hit_cumsum, hit_max_allowed)
+        self.miss_unit_sizes_cumsum[layer_idx].copy_(miss_cumsum.to(torch.int32))
+        self.hit_unit_sizes_cumsum[layer_idx].copy_(hit_cumsum.to(torch.int32))
+        self.miss_num_units[layer_idx].clamp_(min=0, max=units_max)
+        self.hit_num_units[layer_idx].clamp_(min=0, max=units_max)
+
+    def _validate_gather_inputs(self, layer_idx: int, list_keys, list_values, miss_unit_idices, 
+                                miss_unit_sizes, miss_unit_sizes_cumsum, miss_num_units,
+                                hit_unit_idices, hit_unit_sizes, hit_unit_sizes_cumsum, 
+                                hit_num_units, static_len):
+        """
+        Comprehensive pre-kernel validation of all gather_copy_and_concat input parameters.
+        Checks for out-of-bounds indices and invalid configurations.
+        """
+        errors = []
+        warnings = []
+        
+        try:
+            # 1. Validate data buffer dimensions and devices
+            self._debug_log("[VALIDATE] Checking data buffer dimensions...")
+            
+            # steady_zone check: (batch, kv_head, stride, dim)
+            sz_shape = self.steady_zone_keys[layer_idx].shape
+            if len(sz_shape) != 4:
+                errors.append(f"steady_zone_keys wrong shape: {sz_shape}, expected (batch, kv_head, stride, dim)")
+            if sz_shape[-1] != self.head_dim:
+                errors.append(f"steady_zone_keys head_dim {sz_shape[-1]} != {self.head_dim}")
+            if self.static_stride > 0 and static_len > sz_shape[2]:
+                errors.append(f"static_len {static_len} > steady_zone_keys stride {sz_shape[2]}")
+            self._debug_log(f"[VALIDATE] steady_zone_keys: shape={sz_shape}, static_len={static_len}")
+            
+            # list_keys check: (batch, kv_head, list_stride, dim) - NOT (batch*heads, stride, 1, dim)
+            lk_shape = list_keys.shape
+            if len(lk_shape) != 4:
+                errors.append(f"list_keys wrong shape: {lk_shape}, expected (batch, kv_head, list_stride, dim)")
+            if lk_shape[-1] != self.head_dim:
+                errors.append(f"list_keys head_dim {lk_shape[-1]} != {self.head_dim}")
+            if lk_shape[1] * lk_shape[2] != int(self.batch_size * self.kv_head * self.list_stride):
+                # list_keys might be (batch, kv_head, list_stride, dim) or reshaped
+                # Check that total elements match up to the stride dimension
+                if lk_shape[0] == self.batch_size and lk_shape[1] == self.kv_head:
+                    if lk_shape[2] != int(self.list_stride):
+                        errors.append(f"list_keys stride {lk_shape[2]} != list_stride {int(self.list_stride)}")
+            self._debug_log(f"[VALIDATE] list_keys: shape={lk_shape}, expected list_stride={int(self.list_stride)}")
+            
+            # cache_keys check: (batch, kv_head, cache_size, page_size, dim)
+            ck_shape = self.cache_keys[layer_idx].shape
+            if len(ck_shape) != 5:
+                errors.append(f"cache_keys wrong shape: {ck_shape}, expected (batch, kv_head, cache_size, page_size, dim)")
+            if ck_shape[-1] != self.head_dim:
+                errors.append(f"cache_keys head_dim {ck_shape[-1]} != {self.head_dim}")
+            # cache_stride should be cache_size * page_size (from initialization)
+            # Verify consistency with actual shape
+            if ck_shape[0] == self.batch_size and ck_shape[1] == self.kv_head:
+                expected_cache_stride = ck_shape[2]  # cache_size, not cache_size * page_size
+                if expected_cache_stride != int(self.cache_stride):
+                    # Note: cache_stride is set to cache_size in prepare_cache()
+                    self._debug_log(f"[VALIDATE] cache_keys shape={ck_shape} cache_stride={int(self.cache_stride)} (page_size={ck_shape[3]})")
+            self._debug_log(f"[VALIDATE] cache_keys: shape={ck_shape}, cache_stride={int(self.cache_stride)}")
+            
+            # execution_buffer check: (batch*kv_head, stride, 1, dim)
+            eb_shape = self.execution_buffer_keys.shape
+            if len(eb_shape) != 4:
+                errors.append(f"execution_buffer_keys wrong shape: {eb_shape}, expected (batch*kv_head, stride, 1, dim)")
+            if eb_shape[-1] != self.head_dim:
+                errors.append(f"execution_buffer_keys head_dim {eb_shape[-1]} != {self.head_dim}")
+            if eb_shape[0] != int(self.batch_size * self.kv_head):
+                errors.append(f"execution_buffer_keys batch*kv_head {eb_shape[0]} != {int(self.batch_size * self.kv_head)}")
+            if eb_shape[1] != int(self.execution_stride):
+                errors.append(f"execution_buffer_keys stride {eb_shape[1]} != execution_stride {int(self.execution_stride)}")
+            self._debug_log(f"[VALIDATE] execution_buffer_keys: shape={eb_shape}, execution_stride={int(self.execution_stride)}")
+            
+            # 2. Validate index array dimensions
+            self._debug_log("[VALIDATE] Checking index array dimensions...")
+            batch_groups = int(self.batch_groups)
+            
+            for idx_name, idx_tensor in [
+                ("miss_unit_idices", miss_unit_idices),
+                ("hit_unit_idices", hit_unit_idices),
+                ("miss_unit_sizes", miss_unit_sizes),
+                ("hit_unit_sizes", hit_unit_sizes),
+                ("miss_unit_sizes_cumsum", miss_unit_sizes_cumsum),
+                ("hit_unit_sizes_cumsum", hit_unit_sizes_cumsum),
+            ]:
+                if idx_tensor.shape[0] != batch_groups:
+                    errors.append(f"{idx_name} batch_groups {idx_tensor.shape[0]} != {batch_groups}")
+                if len(idx_tensor.shape) != 2:
+                    errors.append(f"{idx_name} wrong dimensions: {idx_tensor.shape}, expected (batch_groups, buffer_size)")
+            
+            for cnt_name, cnt_tensor in [
+                ("miss_num_units", miss_num_units),
+                ("hit_num_units", hit_num_units),
+            ]:
+                if cnt_tensor.shape[0] != batch_groups:
+                    errors.append(f"{cnt_name} batch_groups {cnt_tensor.shape[0]} != {batch_groups}")
+                if len(cnt_tensor.shape) != 1:
+                    errors.append(f"{cnt_name} wrong dimensions: {cnt_tensor.shape}, expected (batch_groups,)")
+            
+            self._debug_log(f"[VALIDATE] Index arrays dimension check passed")
+            
+            # 3. Validate miss unit arrays (src2 = list)
+            self._debug_log("[VALIDATE] Checking miss_unit arrays for list bounds...")
+            list_max = int(self.list_stride)
+            buf_max = int(self.buffer_size * self.page_size)
+            
+            miss_errors = []
+            for g in range(batch_groups):
+                num_units = int(miss_num_units[g].item())
+                for j in range(num_units):
+                    idx = int(miss_unit_idices[g, j].item())
+                    size = int(miss_unit_sizes[g, j].item())
+                    cumsum = int(miss_unit_sizes_cumsum[g, j].item())
+                    
+                    # Check source (list) bounds
+                    if idx < 0:
+                        miss_errors.append(f"miss_unit_idices[{g},{j}]={idx} < 0 (INVALID)")
+                    if idx >= list_max:
+                        miss_errors.append(f"miss_unit_idices[{g},{j}]={idx} >= list_max={list_max}")
+                    if size < 0:
+                        miss_errors.append(f"miss_unit_sizes[{g},{j}]={size} < 0 (INVALID)")
+                    if size > 0 and idx + size > list_max:
+                        miss_errors.append(f"miss_unit[{g},{j}]: idx={idx} + size={size} = {idx+size} > list_max={list_max}")
+                    
+                    # Check destination (execution buffer) bounds
+                    if cumsum < 0:
+                        miss_errors.append(f"miss_unit_sizes_cumsum[{g},{j}]={cumsum} < 0 (INVALID)")
+                    if cumsum >= buf_max:
+                        miss_errors.append(f"miss_unit_sizes_cumsum[{g},{j}]={cumsum} >= buf_max={buf_max}")
+                    if size > 0 and cumsum + size > buf_max:
+                        miss_errors.append(f"miss_unit[{g},{j}]: cumsum={cumsum} + size={size} = {cumsum+size} > buf_max={buf_max}")
+            
+            errors.extend(miss_errors)
+            if not miss_errors:
+                self._debug_log(f"[VALIDATE] miss_unit arrays passed all bounds checks")
+            
+            # 4. Validate hit unit arrays (src3 = cache)
+            # Note: cache is actually flattened in the kernel to (batch*kv_head, cache_size*page_size, 1, dim)
+            # So cache_max should be cache_size * page_size, not just cache_size
+            self._debug_log("[VALIDATE] Checking hit_unit arrays for cache bounds...")
+            # cache_stride is set to cache_size, but the actual flattened size is cache_size * page_size
+            ck_shape = self.cache_keys[layer_idx].shape
+            actual_cache_max = int(ck_shape[2] * ck_shape[3]) if len(ck_shape) >= 4 else int(self.cache_stride)
+            
+            hit_errors = []
+            for g in range(batch_groups):
+                num_units = int(hit_num_units[g].item())
+                for j in range(num_units):
+                    idx = int(hit_unit_idices[g, j].item())
+                    size = int(hit_unit_sizes[g, j].item())
+                    cumsum = int(hit_unit_sizes_cumsum[g, j].item())
+                    
+                    # Skip all-zero entries (unused in cache)
+                    if idx == 0 and size == 0 and cumsum == 0:
+                        continue
+                    
+                    # Check source (cache) bounds
+                    if idx < 0:
+                        hit_errors.append(f"hit_unit_idices[{g},{j}]={idx} < 0 (INVALID)")
+                    if idx >= actual_cache_max:
+                        hit_errors.append(f"hit_unit_idices[{g},{j}]={idx} >= cache_max={actual_cache_max}")
+                    if size < 0:
+                        hit_errors.append(f"hit_unit_sizes[{g},{j}]={size} < 0 (INVALID)")
+                    if size > 0 and idx + size > actual_cache_max:
+                        hit_errors.append(f"hit_unit[{g},{j}]: idx={idx} + size={size} = {idx+size} > cache_max={actual_cache_max}")
+                    
+                    # Check destination (execution buffer) bounds
+                    if cumsum < 0:
+                        hit_errors.append(f"hit_unit_sizes_cumsum[{g},{j}]={cumsum} < 0 (INVALID)")
+                    if cumsum >= buf_max:
+                        hit_errors.append(f"hit_unit_sizes_cumsum[{g},{j}]={cumsum} >= buf_max={buf_max}")
+                    if size > 0 and cumsum + size > buf_max:
+                        hit_errors.append(f"hit_unit[{g},{j}]: cumsum={cumsum} + size={size} = {cumsum+size} > buf_max={buf_max}")
+            
+            errors.extend(hit_errors)
+            if not hit_errors:
+                self._debug_log(f"[VALIDATE] hit_unit arrays passed all bounds checks")
+            
+            # 5. Validate num_units counts
+            self._debug_log("[VALIDATE] Checking num_units counts...")
+            buffer_size = int(self.buffer_size)
+            for g in range(batch_groups):
+                miss_cnt = int(miss_num_units[g].item())
+                hit_cnt = int(hit_num_units[g].item())
+                if miss_cnt < 0 or miss_cnt > buffer_size:
+                    errors.append(f"miss_num_units[{g}]={miss_cnt} out of range [0, {buffer_size}]")
+                if hit_cnt < 0 or hit_cnt > buffer_size:
+                    errors.append(f"hit_num_units[{g}]={hit_cnt} out of range [0, {buffer_size}]")
+            
+            self._debug_log(f"[VALIDATE] num_units counts validation passed")
+            
+            # 6. Validate valid_lengths
+            self._debug_log("[VALIDATE] Checking valid_lengths...")
+            for g in range(batch_groups):
+                vlen = int(self.valid_lengths[g].item())
+                if vlen < 0:
+                    errors.append(f"valid_lengths[{g}]={vlen} < 0 (INVALID)")
+                if vlen > int(self.execution_stride):
+                    warnings.append(f"valid_lengths[{g}]={vlen} > execution_stride={int(self.execution_stride)}")
+            
+            self._debug_log(f"[VALIDATE] valid_lengths validation passed")
+            
+        except Exception as exc:
+            errors.append(f"Validation logic failed: {exc}")
+        
+        # Report results
+        if warnings:
+            for warn in warnings:
+                self._debug_log(f"[VALIDATE WARNING] {warn}")
+        
+        if errors:
+            error_msg = "\n".join([f"  - {e}" for e in errors[:20]])
+            if len(errors) > 20:
+                error_msg += f"\n  ... and {len(errors)-20} more errors"
+            self._debug_log(f"[VALIDATE FAILED] Found {len(errors)} errors in gather_copy_and_concat inputs:\n{error_msg}")
+            raise RuntimeError(f"gather_copy_and_concat input validation failed: {len(errors)} errors found")
+        else:
+            self._debug_log(f"[VALIDATE SUCCESS] All gather_copy_and_concat inputs validated successfully")
+
+    def _print_gather_tensor_contents(self, layer_idx, 
+                                      miss_unit_idices, miss_unit_sizes, miss_unit_sizes_cumsum, miss_num_units,
+                                      hit_unit_idices, hit_unit_sizes, hit_unit_sizes_cumsum, hit_num_units):
+        """
+        Print the complete contents of all gather tensors for detailed inspection.
+        """
+        self._debug_log("="*80)
+        self._debug_log(f"[TENSOR_CONTENTS] Layer {layer_idx} - Complete gather tensor contents")
+        self._debug_log("="*80)
+        
+        try:
+            # Convert all tensors to CPU numpy for inspection
+            mu_idx = miss_unit_idices.to('cpu').numpy() if miss_unit_idices is not None else None
+            mu_sz = miss_unit_sizes.to('cpu').numpy() if miss_unit_sizes is not None else None
+            mu_csum = miss_unit_sizes_cumsum.to('cpu').numpy() if miss_unit_sizes_cumsum is not None else None
+            mu_chunks = miss_num_units.to('cpu').numpy() if miss_num_units is not None else None
+            
+            hu_idx = hit_unit_idices.to('cpu').numpy() if hit_unit_idices is not None else None
+            hu_sz = hit_unit_sizes.to('cpu').numpy() if hit_unit_sizes is not None else None
+            hu_csum = hit_unit_sizes_cumsum.to('cpu').numpy() if hit_unit_sizes_cumsum is not None else None
+            hu_chunks = hit_num_units.to('cpu').numpy() if hit_num_units is not None else None
+            
+            # Print MISS (SRC2/List) tensors
+            self._debug_log("\n[MISS - SRC2/List]")
+            self._debug_log(f"miss_unit_idices shape={mu_idx.shape if mu_idx is not None else None}, dtype={mu_idx.dtype if mu_idx is not None else None}")
+            if mu_idx is not None:
+                for g in range(min(mu_idx.shape[0], 8)):  # Print first 8 groups
+                    num_units = int(mu_chunks[g]) if mu_chunks is not None else mu_idx.shape[1]
+                    indices = mu_idx[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {indices}")
+            
+            self._debug_log(f"miss_unit_sizes shape={mu_sz.shape if mu_sz is not None else None}, dtype={mu_sz.dtype if mu_sz is not None else None}")
+            if mu_sz is not None:
+                for g in range(min(mu_sz.shape[0], 8)):
+                    num_units = int(mu_chunks[g]) if mu_chunks is not None else mu_sz.shape[1]
+                    sizes = mu_sz[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {sizes}")
+            
+            self._debug_log(f"miss_unit_sizes_cumsum shape={mu_csum.shape if mu_csum is not None else None}, dtype={mu_csum.dtype if mu_csum is not None else None}")
+            if mu_csum is not None:
+                for g in range(min(mu_csum.shape[0], 8)):
+                    num_units = int(mu_chunks[g]) if mu_chunks is not None else mu_csum.shape[1]
+                    cumsums = mu_csum[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {cumsums}")
+            
+            self._debug_log(f"miss_num_units shape={mu_chunks.shape if mu_chunks is not None else None}, dtype={mu_chunks.dtype if mu_chunks is not None else None}")
+            if mu_chunks is not None:
+                chunks_list = mu_chunks.tolist()
+                self._debug_log(f"  All groups: {chunks_list}")
+            
+            # Print HIT (SRC3/Cache) tensors
+            self._debug_log("\n[HIT - SRC3/Cache]")
+            self._debug_log(f"hit_unit_idices shape={hu_idx.shape if hu_idx is not None else None}, dtype={hu_idx.dtype if hu_idx is not None else None}")
+            if hu_idx is not None:
+                for g in range(min(hu_idx.shape[0], 8)):
+                    num_units = int(hu_chunks[g]) if hu_chunks is not None else hu_idx.shape[1]
+                    indices = hu_idx[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {indices}")
+            
+            self._debug_log(f"hit_unit_sizes shape={hu_sz.shape if hu_sz is not None else None}, dtype={hu_sz.dtype if hu_sz is not None else None}")
+            if hu_sz is not None:
+                for g in range(min(hu_sz.shape[0], 8)):
+                    num_units = int(hu_chunks[g]) if hu_chunks is not None else hu_sz.shape[1]
+                    sizes = hu_sz[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {sizes}")
+            
+            self._debug_log(f"hit_unit_sizes_cumsum shape={hu_csum.shape if hu_csum is not None else None}, dtype={hu_csum.dtype if hu_csum is not None else None}")
+            if hu_csum is not None:
+                for g in range(min(hu_csum.shape[0], 8)):
+                    num_units = int(hu_chunks[g]) if hu_chunks is not None else hu_csum.shape[1]
+                    cumsums = hu_csum[g, :num_units].tolist()
+                    self._debug_log(f"  Group {g}: {cumsums}")
+            
+            self._debug_log(f"hit_num_units shape={hu_chunks.shape if hu_chunks is not None else None}, dtype={hu_chunks.dtype if hu_chunks is not None else None}")
+            if hu_chunks is not None:
+                chunks_list = hu_chunks.tolist()
+                self._debug_log(f"  All groups: {chunks_list}")
+            
+            self._debug_log("="*80)
+        except Exception as exc:
+            self._debug_log(f"[TENSOR_CONTENTS] Error printing tensors: {exc}")
+
     def set_debug_important(self, positions_by_batch, labels):
         """
         Set important token positions for hit-rate statistics.
@@ -496,74 +953,6 @@ class retroinfer_cache(KV_Cache):
         if self.use_prefill_topk:
             self._prepare_prefill_topk()
         
-        # Statistics: count actual number of non-empty clusters
-        if hasattr(self, 'cluster_size') and len(self.cluster_size) > 0:
-            for ldx in range(self.layer_num):
-                # cluster_size shape: [batch_size*kv_head, n_centroids]
-                cluster_size_layer = self.cluster_size[ldx]  # on GPU or CPU
-                if cluster_size_layer.device.type == 'cuda':
-                    cluster_size_layer = cluster_size_layer.cpu()
-                # Count non-empty clusters (size > 0) per batch*kv_head, then average
-                non_empty = (cluster_size_layer > 0).sum(dim=1).float().mean().item()  # average across batch*kv_head
-                if ldx == 0:  # print once for first layer as representative
-                    print(f"[Cluster Statistics] Layer {ldx}: Total allocated clusters (n_centroids) = {self.n_centroids}, "
-                          f"Average non-empty clusters = {non_empty:.1f}, "
-                          f"Cache cluster num (max limit) = {self.cache_size // math.ceil((self.input_length - self.static_pattern_total) // self.n_centroids / self.page_size) if self.n_centroids > 0 else 0}")
-        
-        # Statistics for topk retrieval: count vectors in selected clusters
-        if self.use_prefill_topk and hasattr(self, 'prefill_cI') and len(self.prefill_cI) > 0:
-            for ldx in range(self.layer_num):
-                if self._prefill_topk_ready[ldx] and self.prefill_cI[ldx] is not None:
-                    # prefill_cI shape: [batch_size*kv_head, max_compute_cluster_num]
-                    selected_cluster_ids = self.prefill_cI[ldx]  # GPU tensor
-                    cluster_size_layer = self.cluster_size[ldx]  # GPU or CPU
-                    
-                    # Move to CPU for statistics
-                    if selected_cluster_ids.device.type == 'cuda':
-                        selected_cluster_ids = selected_cluster_ids.cpu()
-                    if cluster_size_layer.device.type == 'cuda':
-                        cluster_size_layer = cluster_size_layer.cpu()
-                    
-                    # For first batch*kv_head group (representative)
-                    # selected_cluster_ids[0] shape: [max_compute_cluster_num]
-                    # cluster_size_layer[0] shape: [n_centroids]
-                    selected_ids = selected_cluster_ids[0].numpy()  # [max_compute_cluster_num]
-                    cluster_sizes = cluster_size_layer[0].numpy()  # [n_centroids]
-                    
-                    # Count unique selected clusters and their vector counts
-                    unique_selected = set(selected_ids.tolist())
-                    num_selected_clusters = len(unique_selected)
-                    
-                    # Sum vectors in selected clusters
-                    total_vectors = 0
-                    cluster_vector_counts = {}
-                    for cluster_id in unique_selected:
-                        if 0 <= cluster_id < len(cluster_sizes):
-                            vec_count = int(cluster_sizes[cluster_id])
-                            cluster_vector_counts[int(cluster_id)] = vec_count
-                            total_vectors += vec_count
-                    
-                    print(f"[TopK Retrieval Statistics] Layer {ldx}: Selected {num_selected_clusters} clusters (max_compute_cluster_num={self.max_compute_cluster_num}), "
-                          f"Total vectors in selected clusters = {total_vectors}")
-                    
-                    # Calculate statistics
-                    if cluster_vector_counts:
-                        vec_counts = list(cluster_vector_counts.values())
-                        avg_vectors = sum(vec_counts) / len(vec_counts)
-                        min_vectors = min(vec_counts)
-                        max_vectors = max(vec_counts)
-                        print(f"  Average vectors per cluster: {avg_vectors:.1f}, Min: {min_vectors}, Max: {max_vectors}")
-                    
-                    # Print all cluster vector counts
-                    sorted_counts = sorted(cluster_vector_counts.items())
-                    print(f"  All {num_selected_clusters} clusters vector counts (cluster_id: vector_count):")
-                    # Print in a more compact format: 10 clusters per line
-                    for i in range(0, len(sorted_counts), 10):
-                        batch = sorted_counts[i:i+10]
-                        batch_str = ", ".join([f"{cid}:{cnt}" for cid, cnt in batch])
-                        print(f"    {batch_str}")
-                    break  # Only print for first layer
-
         # after meta index is ready on GPU, pre-select topk clusters once using cached prefill queries
         if self.use_prefill_topk:
             self._prepare_prefill_topk()
@@ -792,20 +1181,41 @@ class retroinfer_cache(KV_Cache):
         # assert queries.size(3) == self.head_dim
 
         static_len = self.static_pattern_total if layer_idx == self.layer_num - 1 else self.static_pattern_total + 1
+        self._debug_log(
+            f"compute layer={layer_idx} static_len={static_len} "
+            f"n_centroids={self.n_centroids} nprobe={self.nprobe} "
+            f"max_compute={self.max_compute_cluster_num} es_cluster_num={self.es_cluster_num} "
+            f"buffer_size={self.buffer_size} page_size={self.page_size} "
+            f"list_stride={self.list_stride} cache_stride={self.cache_stride} "
+            f"execution_stride={self.execution_stride} prefill_topk={self.use_prefill_topk}"
+        )
+        
+        # Debug static_len calculation
+        if self.debug_mode:
+            self._debug_log(f"[static_len_debug] layer_idx={layer_idx} layer_num={self.layer_num} "
+                          f"static_pattern_total={self.static_pattern_total} "
+                          f"static_pattern_start={self.static_pattern_start} "
+                          f"static_pattern_end={self.static_pattern_end} "
+                          f"calculation: {static_len} {'(last_layer)' if layer_idx == self.layer_num - 1 else '(not_last_layer)'}")
+        self._debug_tensor_stats("queries", queries)
 
         # search for TopK centroids (either reuse prefill selection, or fallback to per-token search)
         if self.use_prefill_topk and self._prefill_topk_ready[layer_idx]:
             # CPU pinned -> CPU pinned copy for wave_buffer consumption
             self.cluster_ids.copy_(self.prefill_cluster_ids[layer_idx])
             cI = self.prefill_cI[layer_idx]
+            self._debug_tensor_stats("prefill_cluster_ids", self.cluster_ids)
         else:
             batch_gemm_softmax(queries, self.centroids[layer_idx], self.gemm_o, self.norm, self.sum, self.softmax_o,
                                self.batch_groups, self.group_size, self.n_centroids, self.head_dim,
                                self.RSQRT_DIM, 0)       # [batch_size*group_num, group_size, n_centroids]
+            if self.debug_mode:
+                torch.cuda.synchronize()
             dist = torch.sum(self.softmax_o, dim=1)     # [batch_size*group_num, n_centroids]
             dist.masked_fill_(self.centroids_mask[layer_idx], self.DTYPE_MIN)
             cI = torch.topk(dist, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True)[1] # [batch_size*group_num, max_consider_cluster]
             self.cluster_ids.copy_(cI[..., :self.nprobe])
+            self._debug_tensor_stats("cluster_ids", self.cluster_ids)
 
         # estimation zone computation
         if self.es_cluster_num > 0:
@@ -814,6 +1224,8 @@ class retroinfer_cache(KV_Cache):
                                 self.cluster_size[layer_idx], self.es_cluster_size,
                                 cI, self.batch_groups, self.n_centroids, self.es_cluster_num, 
                                 self.max_compute_cluster_num, self.nprobe, self.es_cluster_num)
+            if self.debug_mode:
+                torch.cuda.synchronize()
             
             es_out, es_lse = weighted_flash_decoding(
                 queries.view(self.batch_groups, 1, self.group_size, self.head_dim), 
@@ -829,13 +1241,283 @@ class retroinfer_cache(KV_Cache):
         self.wave_buffer[layer_idx].batch_access()
 
         # assemble the execution buffer
-        gather_copy_and_concat(self.steady_zone_keys[layer_idx], self.list_keys[layer_idx], self.cache_keys[layer_idx], self.execution_buffer_keys, 
-                               self.steady_zone_values[layer_idx], self.list_values[layer_idx], self.cache_values[layer_idx], self.execution_buffer_values,
-                               self.miss_unit_idices[layer_idx], self.miss_unit_sizes[layer_idx], self.miss_unit_sizes_cumsum[layer_idx], self.miss_num_units[layer_idx],
-                               self.hit_unit_idices[layer_idx], self.hit_unit_sizes[layer_idx], self.hit_unit_sizes_cumsum[layer_idx], self.hit_num_units[layer_idx],
-                               self.valid_lengths, self.batch_groups, 
-                               self.static_stride, self.list_stride, self.cache_stride,
-                               self.execution_stride, self.buffer_size, static_len)
+        self._clamp_copy_indices(layer_idx)
+        if self.index_on_gpu:
+            buffers = self._get_index_gpu_buffers(layer_idx, self.execution_buffer_keys.device)
+            buffers["miss_unit_idices"].copy_(self.miss_unit_idices[layer_idx], non_blocking=True)
+            buffers["miss_unit_sizes"].copy_(self.miss_unit_sizes[layer_idx], non_blocking=True)
+            buffers["miss_unit_sizes_cumsum"].copy_(self.miss_unit_sizes_cumsum[layer_idx], non_blocking=True)
+            buffers["miss_num_units"].copy_(self.miss_num_units[layer_idx], non_blocking=True)
+            buffers["hit_unit_idices"].copy_(self.hit_unit_idices[layer_idx], non_blocking=True)
+            buffers["hit_unit_sizes"].copy_(self.hit_unit_sizes[layer_idx], non_blocking=True)
+            buffers["hit_unit_sizes_cumsum"].copy_(self.hit_unit_sizes_cumsum[layer_idx], non_blocking=True)
+            buffers["hit_num_units"].copy_(self.hit_num_units[layer_idx], non_blocking=True)
+            miss_unit_idices = buffers["miss_unit_idices"]
+            miss_unit_sizes = buffers["miss_unit_sizes"]
+            miss_unit_sizes_cumsum = buffers["miss_unit_sizes_cumsum"]
+            miss_num_units = buffers["miss_num_units"]
+            hit_unit_idices = buffers["hit_unit_idices"]
+            hit_unit_sizes = buffers["hit_unit_sizes"]
+            hit_unit_sizes_cumsum = buffers["hit_unit_sizes_cumsum"]
+            hit_num_units = buffers["hit_num_units"]
+        else:
+            miss_unit_idices = self.miss_unit_idices[layer_idx]
+            miss_unit_sizes = self.miss_unit_sizes[layer_idx]
+            miss_unit_sizes_cumsum = self.miss_unit_sizes_cumsum[layer_idx]
+            miss_num_units = self.miss_num_units[layer_idx]
+            hit_unit_idices = self.hit_unit_idices[layer_idx]
+            hit_unit_sizes = self.hit_unit_sizes[layer_idx]
+            hit_unit_sizes_cumsum = self.hit_unit_sizes_cumsum[layer_idx]
+            hit_num_units = self.hit_num_units[layer_idx]
+
+        self._debug_tensor_stats("miss_unit_idices", miss_unit_idices)
+        self._debug_tensor_stats("hit_unit_idices", hit_unit_idices)
+        self._debug_tensor_stats("miss_num_units", miss_num_units)
+        self._debug_tensor_stats("hit_num_units", hit_num_units)
+        if self.debug_mode:
+            self._debug_tensor_stats("miss_unit_sizes", miss_unit_sizes)
+            self._debug_tensor_stats("hit_unit_sizes", hit_unit_sizes)
+            self._debug_tensor_stats("miss_unit_sizes_cumsum", miss_unit_sizes_cumsum)
+            self._debug_tensor_stats("hit_unit_sizes_cumsum", hit_unit_sizes_cumsum)
+            # Check index bounds for src (list) and dst (execution buffer).
+            try:
+                src_end = miss_unit_idices + miss_unit_sizes - 1
+                dst_end = miss_unit_sizes_cumsum + miss_unit_sizes
+                max_src_end = int(src_end.max().item()) if src_end.numel() else -1
+                max_dst_end = int(dst_end.max().item()) if dst_end.numel() else -1
+                self._debug_log(
+                    f"src_end_max={max_src_end} list_max={int(self.list_stride) - 1} "
+                    f"dst_end_max={max_dst_end} buf_max={int(self.buffer_size * self.page_size)}"
+                )
+            except Exception as exc:
+                self._debug_log(f"bound check failed: {exc}")
+        list_keys = self.list_keys[layer_idx]
+        list_values = self.list_values[layer_idx]
+        if self.list_on_gpu:
+            list_buffers = self._get_list_gpu_buffers(layer_idx, self.execution_buffer_keys.device)
+            list_buffers["list_keys"].copy_(list_keys, non_blocking=True)
+            list_buffers["list_values"].copy_(list_values, non_blocking=True)
+            list_keys = list_buffers["list_keys"]
+            list_values = list_buffers["list_values"]
+            if not (list_keys.is_cuda and list_values.is_cuda):
+                raise RuntimeError(
+                    f"RETROINFER_LIST_GPU=1 but list buffers are not CUDA: "
+                    f"keys={list_keys.device}, values={list_values.device}"
+                )
+        if self.debug_mode:
+            self._debug_log(
+                f"list_on_gpu={self.list_on_gpu} list_keys_device={list_keys.device} list_values_device={list_values.device}"
+            )
+            # Extra detailed debugging to help locate CUDA illegal memory accesses.
+            try:
+                # shapes and device info
+                sz_stride = self.steady_zone_keys[layer_idx].shape[2]
+                self._debug_log(f"steady_zone_keys.shape={self.steady_zone_keys[layer_idx].shape} device={self.steady_zone_keys[layer_idx].device} stride={sz_stride}")
+                if static_len > sz_stride:
+                    self._debug_log(f"[WARNING] static_len={static_len} > steady_zone_keys stride={sz_stride}! Will access out-of-bounds")
+                self._debug_log(f"list_keys.shape={list_keys.shape} device={list_keys.device}")
+                self._debug_log(f"cache_keys.shape={self.cache_keys[layer_idx].shape} device={self.cache_keys[layer_idx].device}")
+                self._debug_log(f"execution_buffer_keys.shape={self.execution_buffer_keys.shape} device={self.execution_buffer_keys.device}")
+
+                # numeric parameters used by the kernel
+                self._debug_log(f"batch_groups={self.batch_groups} static_stride={self.static_stride} list_stride={self.list_stride} cache_stride={self.cache_stride} execution_stride={self.execution_stride} buffer_size={self.buffer_size} static_len={static_len}")
+                
+                # Verify batch_groups consistency
+                expected_batch_groups = self.batch_size * self.kv_head
+                if self.batch_groups != expected_batch_groups:
+                    self._debug_log(f"[ERROR] batch_groups mismatch: {self.batch_groups} != batch_size({self.batch_size}) * kv_head({self.kv_head}) = {expected_batch_groups}")
+                
+                # Verify execution_buffer first dimension
+                if self.execution_buffer_keys.shape[0] != self.batch_groups:
+                    self._debug_log(f"[ERROR] execution_buffer_keys batch_groups mismatch: shape[0]={self.execution_buffer_keys.shape[0]} != batch_groups={self.batch_groups}")
+
+                # index tensors summary
+                def _safe_stats(tensor, name):
+                    try:
+                        dev = tensor.device if hasattr(tensor, 'device') else 'cpu'
+                        mx = int(tensor.max().item()) if tensor.numel() else None
+                        mn = int(tensor.min().item()) if tensor.numel() else None
+                        self._debug_log(f"{name}: shape={tuple(tensor.shape)} device={dev} min={mn} max={mx}")
+                    except Exception as _:
+                        self._debug_log(f"{name}: stats failed")
+
+                _safe_stats(miss_unit_idices, 'miss_unit_idices')
+                _safe_stats(miss_unit_sizes, 'miss_unit_sizes')
+                _safe_stats(miss_unit_sizes_cumsum, 'miss_unit_sizes_cumsum')
+                _safe_stats(miss_num_units, 'miss_num_units')
+                _safe_stats(hit_unit_idices, 'hit_unit_idices')
+                _safe_stats(hit_unit_sizes, 'hit_unit_sizes')
+                _safe_stats(hit_unit_sizes_cumsum, 'hit_unit_sizes_cumsum')
+                _safe_stats(hit_num_units, 'hit_num_units')
+                _safe_stats(self.valid_lengths, 'valid_lengths')
+            except Exception as exc:
+                self._debug_log(f"extra debug failed: {exc}")
+        if self.debug_mode:
+            try:
+                self._debug_log(f"gather args: batch_groups={self.batch_groups} data_length1(static_stride)={self.static_stride} data_length2(list_stride)={self.list_stride} data_length3(cache_stride)={self.cache_stride} buffer_length(execution_stride)={self.execution_stride} offset_length(buffer_size)={self.buffer_size} copy_vectors1(static_len)={static_len}")
+                # sample first group's indices and sizes to detect out-of-range values
+                try:
+                    miss0 = miss_unit_idices[0, :min(16, miss_unit_idices.shape[1])].to('cpu').numpy().tolist()
+                    miss_sz0 = miss_unit_sizes[0, :min(16, miss_unit_sizes.shape[1])].to('cpu').numpy().tolist()
+                    miss_csum0 = miss_unit_sizes_cumsum[0, :min(16, miss_unit_sizes_cumsum.shape[1])].to('cpu').numpy().tolist()
+                    self._debug_log(f"miss_unit_idices[0][:16]={miss0}")
+                    self._debug_log(f"miss_unit_sizes[0][:16]={miss_sz0}")
+                    self._debug_log(f"miss_unit_sizes_cumsum[0][:16]={miss_csum0}")
+                except Exception:
+                    self._debug_log("failed to sample miss arrays")
+                # Persist a small sample of index arrays to disk before kernel launch so
+                # we can inspect them after a device-side illegal-access crash.
+                try:
+                    N_sample = min(64, miss_unit_idices.shape[1]) if hasattr(miss_unit_idices, 'shape') else 16
+                    G_sample = min(4, miss_unit_idices.shape[0]) if hasattr(miss_unit_idices, 'shape') else 1
+                    mu_idx = miss_unit_idices[:G_sample, :N_sample].to('cpu').numpy()
+                    mu_sz = miss_unit_sizes[:G_sample, :N_sample].to('cpu').numpy()
+                    mu_csum = miss_unit_sizes_cumsum[:G_sample, :N_sample].to('cpu').numpy()
+                    mu_chunks = miss_num_units[:G_sample].to('cpu').numpy()
+                    try:
+                        hu_idx = hit_unit_idices[:G_sample, :N_sample].to('cpu').numpy()
+                        hu_sz = hit_unit_sizes[:G_sample, :N_sample].to('cpu').numpy()
+                        hu_chunks = hit_num_units[:G_sample].to('cpu').numpy()
+                    except Exception:
+                        hu_idx = hu_sz = hu_chunks = None
+                    sample_fname = os.path.join(os.getcwd(), f"retroinfer_debug_samples_pid{os.getpid()}_layer{layer_idx}_{int(time.time())}.npz")
+                    # compress and save a small sample
+                    np.savez_compressed(sample_fname,
+                                        miss_unit_idices=mu_idx,
+                                        miss_unit_sizes=mu_sz,
+                                        miss_unit_sizes_cumsum=mu_csum,
+                                        miss_num_units=mu_chunks,
+                                        hit_unit_idices=hu_idx,
+                                        hit_unit_sizes=hu_sz,
+                                        hit_num_units=hu_chunks)
+                    self._debug_log(f"wrote debug sample to {sample_fname}")
+                    # Also attempt to persist full arrays (for more thorough post-mortem), if possible
+                    try:
+                        full_fname = os.path.join(os.getcwd(), f"retroinfer_debug_full_pid{os.getpid()}_layer{layer_idx}_{int(time.time())}.npz")
+                        mu_idx_full = miss_unit_idices.to('cpu').numpy()
+                        mu_sz_full = miss_unit_sizes.to('cpu').numpy()
+                        mu_csum_full = miss_unit_sizes_cumsum.to('cpu').numpy()
+                        mu_chunks_full = miss_num_units.to('cpu').numpy()
+                        np.savez_compressed(full_fname,
+                                            miss_unit_idices=mu_idx_full,
+                                            miss_unit_sizes=mu_sz_full,
+                                            miss_unit_sizes_cumsum=mu_csum_full,
+                                            miss_num_units=mu_chunks_full)
+                        self._debug_log(f"wrote full debug sample to {full_fname}")
+                    except Exception:
+                        self._debug_log("failed to persist full debug samples to disk")
+                    self._debug_log(f"wrote debug sample to {sample_fname}")
+                except Exception as _:
+                    self._debug_log("failed to persist debug samples to disk")
+                try:
+                    hit0 = hit_unit_idices[0, :min(16, hit_unit_idices.shape[1])].to('cpu').numpy().tolist()
+                    self._debug_log(f"hit_unit_idices[0][:16]={hit0}")
+                except Exception:
+                    self._debug_log("failed to sample hit arrays")
+            except Exception as exc:
+                self._debug_log(f"gather debug prepare failed: {exc}")
+
+        try:
+            # prepare device-side diagnostic buffer when in debug mode
+            if self.debug_mode:
+                self._prepare_device_diag()
+            
+            # Validate all input parameters before calling the CUDA kernel
+            self._validate_gather_inputs(
+                layer_idx, list_keys, list_values,
+                miss_unit_idices, miss_unit_sizes, miss_unit_sizes_cumsum, miss_num_units,
+                hit_unit_idices, hit_unit_sizes, hit_unit_sizes_cumsum, hit_num_units,
+                static_len
+            )
+
+            # Print complete tensor contents for inspection
+            self._print_gather_tensor_contents(
+                layer_idx,
+                miss_unit_idices, miss_unit_sizes, miss_unit_sizes_cumsum, miss_num_units,
+                hit_unit_idices, hit_unit_sizes, hit_unit_sizes_cumsum, hit_num_units
+            )
+
+            torch.cuda.synchronize()
+            gather_copy_and_concat(self.steady_zone_keys[layer_idx], list_keys, self.cache_keys[layer_idx], self.execution_buffer_keys, 
+                                   self.steady_zone_values[layer_idx], list_values, self.cache_values[layer_idx], self.execution_buffer_values,
+                                   miss_unit_idices, miss_unit_sizes, miss_unit_sizes_cumsum, miss_num_units,
+                                   hit_unit_idices, hit_unit_sizes, hit_unit_sizes_cumsum, hit_num_units,
+                                   self.valid_lengths, self.batch_groups, 
+                                   self.static_stride, self.list_stride, self.cache_stride,
+                                   self.execution_stride, self.buffer_size, static_len)
+            if self.debug_mode:
+                torch.cuda.synchronize()
+        except RuntimeError as e:
+            # Post-mortem CPU-side validation to locate out-of-range indices without blind kernel edits
+            try:
+                self._debug_log(f"gather_copy_and_concat raised: {e}")
+                # move small slices to CPU and check bounds
+                try:
+                    mu_idx = miss_unit_idices.to('cpu').numpy()
+                    mu_sz = miss_unit_sizes.to('cpu').numpy()
+                    mu_csum = miss_unit_sizes_cumsum.to('cpu').numpy()
+                    mu_chunks = miss_num_units.to('cpu').numpy()
+                except Exception:
+                    self._debug_log("failed to copy miss_unit arrays to CPU for post-mortem")
+                    raise
+
+                # check miss (src2 / list) ranges
+                bad = []
+                for g in range(mu_idx.shape[0]):
+                    for j in range(mu_chunks[g]):
+                        s = int(mu_idx[g, j])
+                        c = int(mu_sz[g, j])
+                        if c < 0:
+                            bad.append((g, j, 'neg_copy_size', s, c))
+                        if s < 0 or s + c > int(self.list_stride):
+                            bad.append((g, j, 'out_of_range_list', s, c, int(self.list_stride)))
+
+                # fetch device diagnostic buffer for post-mortem
+                try:
+                    diag = self._get_device_diag()
+                    if diag is not None and diag.numel() > 0:
+                        diag_fname = os.path.join(os.getcwd(), f"retroinfer_device_diag_pid{os.getpid()}_layer{layer_idx}_{int(time.time())}.npz")
+                        np.savez_compressed(diag_fname, diag=diag.numpy())
+                        self._debug_log(f"wrote device diag to {diag_fname}")
+                except Exception:
+                    self._debug_log("failed to fetch device diagnostic buffer")
+
+                if bad:
+                    self._debug_log(f"Found out-of-range entries in miss_unit arrays (list): {bad[:10]}")
+                else:
+                    self._debug_log("No out-of-range entries found in miss_unit (list) arrays")
+
+                # check hit (src3 / cache) ranges if present
+                try:
+                    hu_idx = hit_unit_idices.to('cpu').numpy()
+                    hu_sz = hit_unit_sizes.to('cpu').numpy()
+                    hu_chunks = hit_num_units.to('cpu').numpy()
+                    bad2 = []
+                    for g in range(hu_idx.shape[0]):
+                        for j in range(hu_chunks[g]):
+                            s = int(hu_idx[g, j])
+                            c = int(hu_sz[g, j])
+                            if c < 0:
+                                bad2.append((g, j, 'neg_copy_size', s, c))
+                            if s < 0 or s + c > int(self.cache_stride):
+                                bad2.append((g, j, 'out_of_range_cache', s, c, int(self.cache_stride)))
+                    if bad2:
+                        self._debug_log(f"Found out-of-range entries in hit_unit arrays (cache): {bad2[:10]}")
+                    else:
+                        self._debug_log("No out-of-range entries found in hit_unit (cache) arrays")
+                except Exception:
+                    self._debug_log("failed to copy/validate hit_unit arrays to CPU for post-mortem")
+
+            except Exception as exc:
+                self._debug_log(f"post-mortem validation failed: {exc}")
+            raise
+
+        # Guard against invalid lengths that can crash the CUDA kernel.
+        # Clamp in-place to keep cache_seqlens within valid bounds.
+        if self.valid_lengths.dtype != torch.int32:
+            self.valid_lengths = self.valid_lengths.to(torch.int32)
+        self.valid_lengths.clamp_(min=1, max=int(self.execution_stride))
+        self._debug_tensor_stats("valid_lengths", self.valid_lengths)
 
         if self.sparse_stats_enable:
             self._update_sparse_stats(
@@ -853,13 +1535,32 @@ class retroinfer_cache(KV_Cache):
             cache_seqlens=self.valid_lengths,
             return_softmax_lse=False
         )
+        if self.debug_mode:
+            torch.cuda.synchronize()
 
         # admiss pages from execution buffer to GPU cache
         self.wave_buffer[layer_idx].sync()  # wait for update LRU finish
+        if self.index_on_gpu:
+            buffers = self._get_index_gpu_buffers(layer_idx, self.execution_buffer_keys.device)
+            buffers["update_buffer_indices"].copy_(self.update_buffer_indices[layer_idx], non_blocking=True)
+            buffers["update_unit_sizes"].copy_(self.update_unit_sizes[layer_idx], non_blocking=True)
+            buffers["update_cache_indices"].copy_(self.update_cache_indices[layer_idx], non_blocking=True)
+            buffers["update_num_units"].copy_(self.update_num_units[layer_idx], non_blocking=True)
+            update_buffer_indices = buffers["update_buffer_indices"]
+            update_unit_sizes = buffers["update_unit_sizes"]
+            update_cache_indices = buffers["update_cache_indices"]
+            update_num_units = buffers["update_num_units"]
+        else:
+            update_buffer_indices = self.update_buffer_indices[layer_idx]
+            update_unit_sizes = self.update_unit_sizes[layer_idx]
+            update_cache_indices = self.update_cache_indices[layer_idx]
+            update_num_units = self.update_num_units[layer_idx]
         gather_copy_and_scatter(self.execution_buffer_keys, self.cache_keys[layer_idx], self.execution_buffer_values, self.cache_values[layer_idx],
-                                self.update_buffer_indices[layer_idx], self.update_unit_sizes[layer_idx], self.update_cache_indices[layer_idx], 
-                                self.update_num_units[layer_idx], self.batch_groups, self.execution_stride, self.cache_stride,
+                                update_buffer_indices, update_unit_sizes, update_cache_indices, 
+                                update_num_units, self.batch_groups, self.execution_stride, self.cache_stride,
                                 self.buffer_size, static_len)
+        if self.debug_mode:
+            torch.cuda.synchronize()
 
         return attn_out.view(self.batch_size, 1, self.num_heads, self.head_dim)
 
@@ -1029,61 +1730,13 @@ class retroinfer_cache(KV_Cache):
 
             cI = torch.topk(dist_acc, self.max_compute_cluster_num, dim=-1, largest=True, sorted=True)[1].contiguous()
             self.prefill_cI[ldx] = cI
-            # GPU -> CPU pinned copy for wave buffer
-            self.prefill_cluster_ids[ldx].copy_(cI[..., :self.nprobe], non_blocking=True)
+            # GPU -> CPU pinned copy for wave buffer (must be synced before CPU read)
+            self.prefill_cluster_ids[ldx].copy_(cI[..., :self.nprobe], non_blocking=False)
+            torch.cuda.synchronize(device)
             self._prefill_topk_ready[ldx] = True
 
-            # report hit-rate for important tokens
+            # report hit-rate for important tokens (disabled for quiet runs)
             self._report_important_hit_rate(ldx, cI)
 
     def _report_important_hit_rate(self, layer_idx, cI):
-        if not self.debug_important_enable or not self.debug_important_positions:
-            return
-        if not self.debug_important_labels:
-            return
-
-        labels = self.debug_important_labels
-        group_size = self.group_size
-        kv_head = self.kv_head
-        cI_cpu = cI.detach().cpu()
-
-        for batch_idx in range(self.batch_size):
-            for gdx in range(kv_head):
-                bg = batch_idx * kv_head + gdx
-                selected = set(cI_cpu[bg].tolist())
-
-                label_stats = []
-                total_hit = 0
-                total_total = 0
-                total_in_range = 0
-                total_out = 0
-
-                for label_idx, label in enumerate(labels):
-                    total_positions = len(self.debug_important_positions[batch_idx][label_idx])
-                    in_range = len(self.debug_important_mid_positions[layer_idx][batch_idx][label_idx])
-                    out_range = self.debug_important_out_of_range[layer_idx][batch_idx][label_idx]
-                    cluster_ids = self.debug_important_cluster_ids[layer_idx][batch_idx][label_idx][gdx]
-                    hit = sum(1 for cid in cluster_ids if cid in selected)
-
-                    total_hit += hit
-                    total_total += total_positions
-                    total_in_range += in_range
-                    total_out += out_range
-
-                    rate_total = (hit / total_positions) if total_positions > 0 else 0.0
-                    label_stats.append(
-                        f"{label} hit={hit}/{total_positions} (in={in_range},out={out_range},rate={rate_total:.4f})"
-                    )
-
-                total_rate = (total_hit / total_total) if total_total > 0 else 0.0
-                total_in_rate = (total_hit / total_in_range) if total_in_range > 0 else 0.0
-                summary = (
-                    f"total hit={total_hit}/{total_total} (in={total_in_range},out={total_out},"
-                    f"rate={total_rate:.4f},in_rate={total_in_rate:.4f})"
-                )
-
-                for hdx in range(gdx * group_size, (gdx + 1) * group_size):
-                    print(
-                        f"[Important HitRate] Layer {layer_idx} Batch {batch_idx} Head {hdx} (group {gdx}): "
-                        + " | ".join(label_stats + [summary])
-                    )
+        return

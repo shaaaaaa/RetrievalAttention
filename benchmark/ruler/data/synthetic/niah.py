@@ -41,7 +41,10 @@ sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
 from utils import dump_jsonl
 from tokenizer import select_tokenizer
 import nltk
-nltk.download('punkt_tab')
+try:
+    nltk.data.find('tokenizers/punkt_tab')
+except LookupError:
+    nltk.download('punkt_tab')
 from nltk.tokenize import sent_tokenize
 
 
@@ -58,6 +61,9 @@ parser.add_argument("--num_samples", type=int, required=True, help='number of sa
 parser.add_argument("--random_seed", type=int, default=42)
 parser.add_argument("--template", type=str, default='', help='prompt template')
 parser.add_argument("--remove_newline_tab", action='store_true', help='remove `\n` and `\t` in all strings.')
+parser.add_argument("--no_reuse", dest="reuse_if_exists", action="store_false",
+                    help="do not reuse existing dataset jsonl")
+parser.set_defaults(reuse_if_exists=True)
 
 # Complexity Configurations
 parser.add_argument("--num_needle_k", type=int, default=1)
@@ -71,6 +77,15 @@ args = parser.parse_args()
 random.seed(args.random_seed)
 np.random.seed(args.random_seed)
 args.num_needle_k = max(args.num_needle_k, args.num_needle_q)
+
+save_file = args.save_dir / f'{args.save_name}' / f'{args.subset}.jsonl'
+if args.reuse_if_exists and save_file.exists():
+    with open(save_file, "r", encoding="utf-8") as f:
+        existing_lines = sum(1 for _ in f)
+    if existing_lines >= args.num_samples:
+        print(f"Reuse existing dataset: {save_file} ({existing_lines} lines >= {args.num_samples})")
+        sys.exit(0)
+    print(f"Existing dataset has {existing_lines} lines < {args.num_samples}, regenerating.")
 
 # Load Tokenizer
 TOKENIZER = select_tokenizer(args.tokenizer_type, args.tokenizer_path)
@@ -258,7 +273,6 @@ def generate_samples(num_samples: int, max_seq_length: int, save_dir: str, incre
 
 
 def main():
-    save_file = args.save_dir / f'{args.save_name}' / f'{args.subset}.jsonl'
     save_file.parent.mkdir(parents=True, exist_ok=True)
 
     write_jsons = generate_samples(

@@ -30,7 +30,13 @@ BUDGET_RATIO=${7}
 ESTIMATE_RATIO=${8}
 
 # Model and Tokenizer
-source ruler_config_models.sh
+# source config files relative to the script directory
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "${SCRIPT_DIR}/ruler_config_models.sh"
+# run from script dir so relative paths (data/, pred/, eval/) resolve
+cd "${SCRIPT_DIR}"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+export PYTHONPATH="${REPO_ROOT}/library/retroinfer:${PYTHONPATH:-}"
 MODEL_NAME=${1}
 MODEL_CONFIG=$(MODEL_SELECT ${MODEL_NAME})
 IFS=":" read MODEL_NAME MODEL_TEMPLATE_TYPE MODEL_FRAMEWORK TOKENIZER_PATH TOKENIZER_TYPE <<< "$MODEL_CONFIG"
@@ -39,8 +45,18 @@ if [ -z "${MODEL_NAME}" ]; then
     exit 1
 fi
 
+# quick shorthand mapping: accept some common short names
+if [ "${1}" = "llama-3-8-8b-1048k" ] || [ "${1}" = "llama-3-8b-1048k" ]; then
+    MODEL_NAME="gradientai/Llama-3-8B-Instruct-Gradient-1048k"
+    MODEL_TEMPLATE_TYPE="meta-chat"
+    MODEL_FRAMEWORK="hf"
+    TOKENIZER_PATH="${MODEL_NAME}"
+    TOKENIZER_TYPE="hf"
+fi
+
 # Benchmark and Tasks
-source ruler_config_tasks.sh
+# source tasks config relative to the script directory
+source "${SCRIPT_DIR}/ruler_config_tasks.sh"
 BENCHMARK=${2}
 declare -n TASKS=$BENCHMARK
 if [ -z "${TASKS}" ]; then
@@ -69,7 +85,7 @@ python -u data/prepare.py \
     ${REMOVE_NEWLINE_TAB}
 
 DTYPE=${6}
-python -u pred/call_api.py \
+CUDA_LAUNCH_BLOCKING=1  python -u pred/call_api.py \
     --model_name ${MODEL_NAME} \
     --attn_type ${ATTN_TYPE} \
     --max_len ${MAX_SEQ_LENGTH} \

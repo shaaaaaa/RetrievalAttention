@@ -234,6 +234,9 @@ def segment_k_means(
     centroid_indices = torch.arange(num_centroids, dtype=torch.float32, device=key.device) * (num_tokens / num_centroids)
     centroid_indices += num_tokens / num_centroids / 2
     centroid_indices = centroid_indices.to(torch.int64)
+    # Clamp to valid token range to avoid out-of-bounds access.
+    if num_tokens > 0:
+        centroid_indices = torch.clamp(centroid_indices, max=num_tokens - 1)
     centroids = torch.index_select(key, dim=1, index=centroid_indices)
 
     assert num_centroids % num_segments == 0

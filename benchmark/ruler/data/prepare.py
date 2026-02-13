@@ -47,6 +47,13 @@ except LookupError:
     nltk.download('punkt')
 
 
+def count_jsonl_lines(file_path: Path) -> int:
+    if not file_path.exists():
+        return 0
+    with open(file_path, "r", encoding="utf-8") as f:
+        return sum(1 for _ in f)
+
+
 Templates = {
     'base': "{task_template}",
 
@@ -100,6 +107,15 @@ def main(args):
     random_seed = 42 + args.chunk_idx
 
     
+    save_file = args.save_dir / args.task / f"{args.subset}.jsonl"
+    if args.reuse_if_exists and save_file.exists():
+        existing_lines = count_jsonl_lines(save_file)
+        if existing_lines >= num_samples:
+            print(f"Reuse existing dataset: {save_file} ({existing_lines} lines >= {num_samples})")
+            print(f"Used time: {round((time.time() - start_time) / 60, 1)} minutes")
+            return
+        print(f"Existing dataset has {existing_lines} lines < {num_samples}, regenerating.")
+
     try:
         script = os.path.join(curr_folder, args.benchmark, f"{config['task']}.py")
         additional_args = " ".join([f"--{k} {v}" for k, v in config['args'].items()])
@@ -135,7 +151,6 @@ def main(args):
     except subprocess.CalledProcessError as e:
         print("Error output:", e.stderr)
 
-    save_file = args.save_dir / args.task / f"{args.subset}.jsonl"
     print(f"Prepare {args.task} with lines: {args.num_samples} to {save_file}")
     print(f"Used time: {round((time.time() - start_time) / 60, 1)} minutes")
     
@@ -154,6 +169,9 @@ if __name__ == '__main__':
     parser.add_argument("--chunk_amount", type=int, default=1, help='size of split chunk')
     parser.add_argument("--subset", type=str, default='validation', help='Options: validation or test')
     parser.add_argument("--random_seed", type=int, default=42)
+    parser.add_argument("--no_reuse", dest="reuse_if_exists", action="store_false",
+                        help="do not reuse existing dataset jsonl")
+    parser.set_defaults(reuse_if_exists=True)
 
     args = parser.parse_args()
     main(args)

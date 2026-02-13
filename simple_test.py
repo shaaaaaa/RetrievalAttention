@@ -92,7 +92,7 @@ def generate_config(model_name, context_len, attn_type):
         original_config[attn_type]['nprobe'] = nprobe
         original_config[attn_type]['cache_cluster_num'] = nprobe*3
         original_config[attn_type]['max_compute_cluster_num'] = max(int(n_clusters/4), nprobe)
-        original_config[attn_type]['sparse_stats_enable'] = True
+        original_config[attn_type]['sparse_stats_enable'] = False
         original_config[attn_type]['sparse_topk_ratio'] = 0.05
         original_config[attn_type]['sparse_output_dir'] = os.path.join(PROJECT_ROOT, "sparse_stats")
         original_config[attn_type]['sparse_report_topk'] = 5
@@ -101,9 +101,6 @@ def generate_config(model_name, context_len, attn_type):
         original_config[attn_type]['attention_matrix_head'] = 0
         original_config[attn_type]['attention_matrix_max_tokens'] = 256
         original_config[attn_type]['attention_matrix_output_dir'] = os.path.join(PROJECT_ROOT, "sparse_stats")
-    
-    if attn_type != "Full_Flash_Attn":
-        print(original_config[attn_type])
     
     return original_config
 
